@@ -14,6 +14,63 @@ use crate::process;
 use crate::resource::{Kind, Mode, Resource};
 use crate::util;
 
+/// Lease schema version written by this binary.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Protection and admission precedence for a claim group.
+///
+/// A class never authorises displacing a holder. `resident` leases are
+/// protected from class-based loss paths and wait ahead of other classes;
+/// `opportunistic` leases are best-effort and yield their renewal to a
+/// higher-precedence waiter. Rank order is `resident < normal <
+/// opportunistic` (lower value waits first).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LeaseClass {
+    Resident,
+    #[default]
+    Normal,
+    Opportunistic,
+}
+
+impl LeaseClass {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "resident" => Some(Self::Resident),
+            "normal" => Some(Self::Normal),
+            "opportunistic" => Some(Self::Opportunistic),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resident => "resident",
+            Self::Normal => "normal",
+            Self::Opportunistic => "opportunistic",
+        }
+    }
+
+    /// Lower rank waits first and wins admission over higher ranks.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Resident => 0,
+            Self::Normal => 1,
+            Self::Opportunistic => 2,
+        }
+    }
+
+    /// Code-level default TTL. Config keys for class defaults are a later
+    /// decision because `Config` rejects unknown fields.
+    pub fn default_ttl(self) -> Duration {
+        match self {
+            Self::Resident => Duration::from_secs(24 * 60 * 60),
+            Self::Normal => Duration::from_secs(30 * 60),
+            Self::Opportunistic => Duration::from_secs(5 * 60),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lease {
     pub id: String,
@@ -23,6 +80,8 @@ pub struct Lease {
     pub key: String,
     pub display: String,
     pub mode: Mode,
+    #[serde(default)]
+    pub class: LeaseClass,
     pub exact: bool,
     pub host: Option<String>,
     pub proto: Option<String>,
@@ -66,6 +125,8 @@ pub struct Waiter {
     pub id: String,
     pub agent: String,
     pub resources: Vec<Resource>,
+    #[serde(default)]
+    pub class: LeaseClass,
     pub requested_at: f64,
     pub expires_at: f64,
 }
@@ -121,6 +182,7 @@ pub struct Event {
 pub struct ClaimRequest {
     pub agent: String,
     pub resources: Vec<Resource>,
+    pub class: LeaseClass,
     pub ttl: Duration,
     pub wait: Duration,
     pub reason: String,
@@ -197,58 +259,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        self.conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS leases (
-                id TEXT PRIMARY KEY,
-                group_id TEXT NOT NULL,
-                agent TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                key TEXT NOT NULL,
-                display TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                exact INTEGER NOT NULL DEFAULT 0,
-                host TEXT,
-                proto TEXT,
-                meta TEXT NOT NULL,
-                pid INTEGER,
-                pid_start TEXT,
-                host_name TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                heartbeat_at REAL NOT NULL,
-                expires_at REAL NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS leases_group ON leases(group_id);
-            CREATE INDEX IF NOT EXISTS leases_kind_key ON leases(kind, key);
-            CREATE INDEX IF NOT EXISTS leases_host ON leases(host_name);
-
-            CREATE TABLE IF NOT EXISTS waiters (
-                id TEXT PRIMARY KEY,
-                agent TEXT NOT NULL,
-                resources TEXT NOT NULL,
-                host_name TEXT NOT NULL,
-                pid INTEGER,
-                pid_start TEXT,
-                requested_at REAL NOT NULL,
-                expires_at REAL NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS waiters_host ON waiters(host_name, requested_at);
-
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL NOT NULL,
-                kind TEXT NOT NULL,
-                agent TEXT,
-                lease_id TEXT,
-                resources TEXT,
-                detail TEXT
-            );
-            CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
-
-            PRAGMA user_version = 1;
-            "#,
-        )?;
-        Ok(())
+        migrate_conn(&self.conn)
     }
 
     pub fn claim(&self, request: ClaimRequest) -> Result<ClaimResult> {
@@ -275,10 +286,34 @@ impl Store {
                 TryClaim::Blocked {
                     conflicts,
                     earlier_waiter,
+                    precedence,
+                    superseded,
                 } => {
+                    if superseded {
+                        if let Some(id) = &waiter_id {
+                            if let Some(class) = self.superseded_by(id) {
+                                return Err(Error::Superseded(format!(
+                                    "waiter {id} was superseded by a higher-precedence {class} waiter"
+                                )));
+                            }
+                        }
+                        // The row vanished without a supersession event; fall
+                        // through so the deadline check reports a timeout.
+                    }
                     if request.wait == Duration::ZERO {
                         if let Some(id) = &waiter_id {
                             let _ = self.delete_waiter(id);
+                        }
+                        if precedence {
+                            return Err(Error::WaiterPrecedence(format!(
+                                "{} would barge a higher-precedence waiter",
+                                request
+                                    .resources
+                                    .iter()
+                                    .map(|r| r.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )));
                         }
                         return Err(Error::Conflict(format_conflicts(&conflicts)));
                     }
@@ -320,9 +355,9 @@ impl Store {
             None => (None, None),
         };
         tx.execute(
-            "INSERT INTO waiters (id, agent, resources, host_name, pid, pid_start, requested_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, request.agent, resources, self.host, pid, pid_start, requested_at, expires_at],
+            "INSERT INTO waiters (id, agent, resources, host_name, pid, pid_start, requested_at, expires_at, class)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, request.agent, resources, self.host, pid, pid_start, requested_at, expires_at, request.class.as_str()],
         )?;
         self.log_event_tx(
             &tx,
@@ -330,7 +365,11 @@ impl Store {
             Some(&request.agent),
             None,
             Some(&request.resources),
-            Some(&serde_json::json!({ "waiter": id, "wait": request.wait.as_secs_f64() })),
+            Some(&serde_json::json!({
+                "waiter": id,
+                "wait": request.wait.as_secs_f64(),
+                "class": request.class.as_str(),
+            })),
         )?;
         tx.commit()?;
         Ok(id)
@@ -348,10 +387,31 @@ impl Store {
         let leases = self.active_tx(&tx)?;
         let now = now();
 
-        let mut earlier_waiter = false;
-        if let Some(id) = waiter_id {
-            earlier_waiter = self.earlier_waiter_blocks(&tx, id, &request.resources, now)?;
+        // A superseded waiter's row is gone; never let it acquire by racing a
+        // free resource. This is waiter-only: no lease row is ever deleted.
+        let superseded = match waiter_id {
+            Some(id) => !self.waiter_exists_tx(&tx, id)?,
+            None => false,
+        };
+        if superseded {
+            tx.commit()?;
+            return Ok(TryClaim::Blocked {
+                conflicts: Vec::new(),
+                earlier_waiter: true,
+                precedence: false,
+                superseded: true,
+            });
         }
+
+        // A higher-precedence demand removes queued opportunistic waiters.
+        // This deletes waiter rows only; the no-eviction invariant for lease
+        // holders is unaffected.
+        self.supersede_lower_waiters(&tx, &request.resources, request.class, &request.agent)?;
+
+        let precedence =
+            self.waiter_precedence(&tx, waiter_id, &request.resources, request.class, now)?;
+        let earlier_waiter = waiter_id.is_some() && !matches!(precedence, WaiterPrecedence::None);
+        let precedence = matches!(precedence, WaiterPrecedence::HigherRank);
 
         let mut conflicts = Vec::new();
         if !earlier_waiter {
@@ -392,12 +452,25 @@ impl Store {
             }
         }
 
-        if !conflicts.is_empty() || earlier_waiter {
+        if !conflicts.is_empty() || earlier_waiter || precedence {
+            // Persist the reaper's work and any waiter supersession before
+            // reporting the block; otherwise the transaction rolls back.
+            tx.commit()?;
             return Ok(TryClaim::Blocked {
                 conflicts,
                 earlier_waiter,
+                precedence,
+                superseded: false,
             });
         }
+
+        // No-eviction invariant (N): a claim never deletes or shortens a
+        // holder. Snapshot every holder after the reaper ran, insert, then
+        // prove the snapshot is intact inside the same transaction.
+        let holders_before: Vec<(String, LeaseClass, f64)> = leases
+            .iter()
+            .map(|lease| (lease.id.clone(), lease.class, lease.expires_at))
+            .collect();
 
         let group_id = Uuid::new_v4().to_string();
         let mut inserted = Vec::new();
@@ -425,8 +498,8 @@ impl Store {
                 None => (None, None),
             };
             tx.execute(
-                "INSERT INTO leases (id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16)",
+                "INSERT INTO leases (id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16, ?17)",
                 params![
                     id,
                     group_id,
@@ -444,6 +517,7 @@ impl Store {
                     self.host,
                     now,
                     now + request.ttl.as_secs_f64(),
+                    request.class.as_str(),
                 ],
             )?;
             inserted.push(Lease {
@@ -454,6 +528,7 @@ impl Store {
                 key: resource.key.clone(),
                 display: resource.display.clone(),
                 mode: resource.mode,
+                class: request.class,
                 exact: resource.exact,
                 host: resource.host.clone(),
                 proto: resource.proto.clone(),
@@ -465,6 +540,17 @@ impl Store {
                 heartbeat_at: now,
                 expires_at: now + request.ttl.as_secs_f64(),
             });
+        }
+        let holders_after = self.active_tx(&tx)?;
+        for (id, class, expires_at) in &holders_before {
+            let intact = holders_after.iter().any(|lease| {
+                lease.id == *id && lease.class == *class && lease.expires_at == *expires_at
+            });
+            if !intact {
+                return Err(Error::Failed(format!(
+                    "no-eviction invariant violated: holder {id} changed while claiming"
+                )));
+            }
         }
         if let Some(id) = waiter_id {
             tx.execute("DELETE FROM waiters WHERE id = ?1", params![id])?;
@@ -479,6 +565,7 @@ impl Store {
                 "reason": request.reason,
                 "ttl": request.ttl.as_secs_f64(),
                 "pid": request.pid.as_ref().map(|(pid, _)| *pid),
+                "class": request.class.as_str(),
             })),
         )?;
         tx.commit()?;
@@ -489,46 +576,72 @@ impl Store {
         }))
     }
 
-    fn earlier_waiter_blocks(
+    /// Class-aware admission precedence. A queued waiter blocks this request
+    /// when it has a better class rank, or the same rank and an earlier
+    /// request time. A zero-wait claim (`waiter_id == None`) ignores
+    /// same-rank waiters, preserving today's barging behaviour, but is still
+    /// blocked by a strictly higher-precedence waiter (P-6).
+    fn waiter_precedence(
         &self,
         tx: &Transaction,
-        waiter_id: &str,
+        waiter_id: Option<&str>,
         resources: &[Resource],
+        class: LeaseClass,
         now: f64,
-    ) -> Result<bool> {
+    ) -> Result<WaiterPrecedence> {
+        let (my_requested_at, my_id) = match waiter_id {
+            Some(id) => {
+                let row: Option<(f64, String)> = tx
+                    .query_row(
+                        "SELECT requested_at, id FROM waiters WHERE id = ?1",
+                        params![id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some(pair) = row else {
+                    return Ok(WaiterPrecedence::None);
+                };
+                pair
+            }
+            None => (f64::INFINITY, String::new()),
+        };
+
         let mut stmt = tx.prepare(
-            "SELECT id, agent, resources, requested_at, expires_at, pid, pid_start
+            "SELECT id, resources, requested_at, pid, pid_start, class
              FROM waiters
-             WHERE host_name = ?1 AND expires_at > ?2
-             ORDER BY requested_at ASC, id ASC",
+             WHERE host_name = ?1 AND expires_at > ?2",
         )?;
         let rows = stmt.query_map(params![self.host, now], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, f64>(3)?,
-                row.get::<_, f64>(4)?,
-                row.get::<_, Option<u32>>(5)?,
-                row.get::<_, Option<String>>(6)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, Option<u32>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })?;
-        let mut earlier = Vec::new();
+        let mut result = WaiterPrecedence::None;
         for row in rows {
-            let (id, agent, resources_raw, requested_at, expires_at, pid, pid_start) = row?;
-            if id == waiter_id {
-                break;
+            let (id, resources_raw, requested_at, pid, pid_start, class_raw) = row?;
+            if Some(id.as_str()) == waiter_id {
+                continue;
             }
             let alive = match pid {
                 Some(pid) => process::is_alive(pid, pid_start.as_deref()),
                 None => true,
             };
-            if !alive || expires_at <= now {
+            if !alive {
                 continue;
             }
-            earlier.push((id, agent, resources_raw, requested_at));
-        }
-        for (_, _, resources_raw, _) in earlier {
+            let other_class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            let higher = other_class.rank() < class.rank();
+            let same_rank_earlier = waiter_id.is_some()
+                && other_class.rank() == class.rank()
+                && (requested_at, id.clone()) < (my_requested_at, my_id.clone());
+            if !higher && !same_rank_earlier {
+                continue;
+            }
             let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
                 continue;
             };
@@ -537,10 +650,113 @@ impl Store {
                     .iter()
                     .any(|b| a.conflicts_with(b, self.case_insensitive()))
             }) {
-                return Ok(true);
+                result = if higher {
+                    WaiterPrecedence::HigherRank
+                } else if result == WaiterPrecedence::None {
+                    WaiterPrecedence::SameRankEarlier
+                } else {
+                    result
+                };
+                if result == WaiterPrecedence::HigherRank {
+                    break;
+                }
             }
         }
-        Ok(false)
+        Ok(result)
+    }
+
+    /// P-2 supersession: a higher-precedence demand deletes queued
+    /// opportunistic waiters for the same resources. Only waiter rows are
+    /// removed; lease holders are never touched.
+    fn supersede_lower_waiters(
+        &self,
+        tx: &Transaction,
+        resources: &[Resource],
+        class: LeaseClass,
+        agent: &str,
+    ) -> Result<()> {
+        if class == LeaseClass::Opportunistic {
+            return Ok(());
+        }
+        let mut stmt =
+            tx.prepare("SELECT id, agent, resources, class FROM waiters WHERE host_name = ?1")?;
+        let rows = stmt.query_map(params![self.host], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut doomed = Vec::new();
+        for row in rows {
+            let (id, other_agent, resources_raw, class_raw) = row?;
+            let other_class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            // Only opportunistic waiters yield. Normal and resident waiters
+            // are never superseded, whatever the demanding class is.
+            if other_class != LeaseClass::Opportunistic {
+                continue;
+            }
+            let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
+                continue;
+            };
+            if resources.iter().any(|a| {
+                other
+                    .iter()
+                    .any(|b| a.conflicts_with(b, self.case_insensitive()))
+            }) {
+                doomed.push((id, other_agent));
+            }
+        }
+        drop(stmt);
+        for (id, other_agent) in doomed {
+            tx.execute("DELETE FROM waiters WHERE id = ?1", params![id])?;
+            self.log_event_tx(
+                tx,
+                "waiter.superseded",
+                Some(&other_agent),
+                None,
+                Some(resources),
+                Some(&serde_json::json!({
+                    "waiter": id,
+                    "superseded_by": class.as_str(),
+                    "by": agent,
+                })),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn waiter_exists_tx(&self, tx: &Transaction, id: &str) -> Result<bool> {
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM waiters WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    fn superseded_by(&self, id: &str) -> Option<String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT detail FROM events WHERE kind = 'waiter.superseded'
+                 ORDER BY id DESC LIMIT 50",
+            )
+            .ok()?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+        for row in rows.flatten() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&row) else {
+                continue;
+            };
+            if value.get("waiter").and_then(|v| v.as_str()) == Some(id) {
+                return value
+                    .get("superseded_by")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+        }
+        None
     }
 
     fn case_insensitive(&self) -> bool {
@@ -550,7 +766,7 @@ impl Store {
     fn reap(&self, tx: &Transaction) -> Result<()> {
         let now = now();
         let mut stmt = tx.prepare(
-            "SELECT id, group_id, agent, display, pid, pid_start, expires_at FROM leases",
+            "SELECT id, group_id, agent, display, pid, pid_start, expires_at, class FROM leases",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -561,21 +777,30 @@ impl Store {
                 row.get::<_, Option<u32>>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, f64>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })?;
         let candidates: Vec<_> = rows.filter_map(std::result::Result::ok).collect();
         drop(stmt);
         let mut expired = Vec::new();
-        for (id, group_id, agent, display, pid, pid_start, expires_at) in candidates {
-            let dead = match pid {
-                Some(pid) => !process::is_alive(pid, pid_start.as_deref()),
+        for (id, group_id, agent, display, pid, pid_start, expires_at, class_raw) in candidates {
+            let holder_alive = match pid {
+                Some(pid) => process::is_alive(pid, pid_start.as_deref()),
                 None => false,
             };
-            if dead || expires_at <= now {
-                expired.push((id, group_id, agent, display, dead));
+            let dead = pid.is_some() && !holder_alive;
+            let class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            // A resident lease with a live bound holder is not reaped on TTL
+            // expiry: the holder's liveness bounds it, so a lost heartbeat or
+            // a long-running child cannot silently drop protection. A dead
+            // holder, or a resident with no bound pid, still expires.
+            let expired_by_ttl =
+                expires_at <= now && !(class == LeaseClass::Resident && holder_alive);
+            if dead || expired_by_ttl {
+                expired.push((id, group_id, agent, display, dead, class));
             }
         }
-        for (id, group_id, agent, display, dead) in expired {
+        for (id, group_id, agent, display, dead, class) in expired {
             tx.execute("DELETE FROM leases WHERE id = ?1", params![id])?;
             self.log_event_tx(
                 tx,
@@ -587,7 +812,11 @@ impl Store {
                 Some(&agent),
                 Some(&group_id),
                 None,
-                Some(&serde_json::json!({ "lease": id, "resource": display })),
+                Some(&serde_json::json!({
+                    "lease": id,
+                    "resource": display,
+                    "class": class.as_str(),
+                })),
             )?;
         }
 
@@ -629,7 +858,7 @@ impl Store {
 
     fn active_tx(&self, tx: &Transaction) -> Result<Vec<Lease>> {
         let mut stmt = tx.prepare(
-            "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at
+            "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
              FROM leases WHERE host_name = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map(params![self.host], row_to_lease)?;
@@ -664,11 +893,17 @@ impl Store {
         Ok(conflicts)
     }
 
-    pub fn release(&self, group_or_id: &str, agent: &str, force: bool) -> Result<Vec<Lease>> {
+    pub fn release(
+        &self,
+        group_or_id: &str,
+        agent: &str,
+        force: bool,
+        include_resident: bool,
+    ) -> Result<Vec<Lease>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         self.reap(&tx)?;
         let mut stmt = tx.prepare(
-            "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at
+            "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
              FROM leases WHERE group_id = ?1 OR id = ?1",
         )?;
         let rows = stmt.query_map(params![group_or_id], row_to_lease)?;
@@ -693,6 +928,23 @@ impl Store {
                 )));
             }
         }
+        if force && !include_resident {
+            let residents: Vec<&Lease> = leases
+                .iter()
+                .filter(|l| l.class == LeaseClass::Resident)
+                .collect();
+            if !residents.is_empty() {
+                return Err(Error::NotOwner(format!(
+                    "{} includes resident lease(s) held by {}; pass --include-resident to release them",
+                    group_or_id,
+                    residents
+                        .iter()
+                        .map(|l| l.holder())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
         for lease in &leases {
             tx.execute("DELETE FROM leases WHERE id = ?1", params![lease.id])?;
         }
@@ -702,7 +954,11 @@ impl Store {
             Some(agent),
             Some(&leases[0].group_id),
             Some(&leases.iter().map(|l| l.resource()).collect::<Vec<_>>()),
-            Some(&serde_json::json!({ "count": leases.len(), "force": force })),
+            Some(&serde_json::json!({
+                "count": leases.len(),
+                "force": force,
+                "class": leases[0].class.as_str(),
+            })),
         )?;
         tx.commit()?;
         Ok(leases)
@@ -711,7 +967,7 @@ impl Store {
     pub fn release_one(&self, lease_id: &str, agent: &str) -> Result<Option<Lease>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut stmt = tx.prepare(
-            "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at
+            "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
              FROM leases WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![lease_id], row_to_lease)?;
@@ -734,15 +990,25 @@ impl Store {
             Some(agent),
             Some(&lease.group_id),
             Some(&[lease.resource()]),
-            Some(&serde_json::json!({ "count": 1, "partial": true })),
+            Some(&serde_json::json!({
+                "count": 1,
+                "partial": true,
+                "class": lease.class.as_str(),
+            })),
         );
         tx.commit()?;
         Ok(Some(lease))
     }
 
-    pub fn release_mine(&self, agent: &str) -> Result<Vec<Lease>> {
+    pub fn release_mine(&self, agent: &str, include_resident: bool) -> Result<Vec<Lease>> {
         let active = self.active()?;
-        let mine: Vec<Lease> = active.into_iter().filter(|l| l.agent == agent).collect();
+        // N8: `release --mine` is identity-scoped, so a sibling process sharing
+        // ARBITER_AGENT could otherwise drop a resident lease. Resident leases
+        // are skipped unless the operator passes --include-resident.
+        let mine: Vec<Lease> = active
+            .into_iter()
+            .filter(|l| l.agent == agent && (include_resident || l.class != LeaseClass::Resident))
+            .collect();
         if mine.is_empty() {
             return Ok(Vec::new());
         }
@@ -752,7 +1018,7 @@ impl Store {
             groups.insert(lease.group_id.clone(), ());
         }
         for group in groups.keys() {
-            if let Ok(mut leases) = self.release(group, agent, false) {
+            if let Ok(mut leases) = self.release(group, agent, false, true) {
                 released.append(&mut leases);
             }
         }
@@ -762,6 +1028,53 @@ impl Store {
     pub fn renew(&self, group_or_id: &str, agent: &str, ttl: Duration) -> Result<usize> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let now = now();
+        let mut stmt = tx.prepare(
+            "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
+             FROM leases WHERE (group_id = ?1 OR id = ?1) AND agent = ?2",
+        )?;
+        let leases: Vec<Lease> = stmt
+            .query_map(params![group_or_id, agent], row_to_lease)?
+            .filter_map(std::result::Result::ok)
+            .collect();
+        drop(stmt);
+        if leases.is_empty() {
+            return Err(Error::NotOwner(format!(
+                "no lease or group {group_or_id} is held by {agent}"
+            )));
+        }
+
+        // P-3 opportunistic yield: a resident or normal waiter queued for a
+        // conflicting resource refuses the opportunistic holder's renewal.
+        // The lease then ends at its current TTL; it is never deleted here.
+        let opportunistic: Vec<&Lease> = leases
+            .iter()
+            .filter(|l| l.class == LeaseClass::Opportunistic)
+            .collect();
+        if !opportunistic.is_empty() {
+            let resources: Vec<Resource> =
+                opportunistic.iter().map(|lease| lease.resource()).collect();
+            if self.higher_ranked_waiter_conflicts(&tx, &resources, now)? {
+                let target = opportunistic[0];
+                self.log_event_tx(
+                    &tx,
+                    "lease.renew_refused",
+                    Some(agent),
+                    Some(&target.group_id),
+                    Some(&resources),
+                    Some(&serde_json::json!({
+                        "lease": target.id,
+                        "class": target.class.as_str(),
+                        "reason": "higher-precedence waiter queued",
+                    })),
+                )?;
+                tx.commit()?;
+                return Err(Error::Yielded(format!(
+                    "lease {} is opportunistic and a higher-precedence waiter is queued; it will end at its current TTL",
+                    target.id
+                )));
+            }
+        }
+
         let changed = tx.execute(
             "UPDATE leases SET expires_at = ?1, heartbeat_at = ?2 WHERE (group_id = ?3 OR id = ?3) AND agent = ?4",
             params![now + ttl.as_secs_f64(), now, group_or_id, agent],
@@ -773,6 +1086,53 @@ impl Store {
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// True when a resident or normal waiter is queued for a conflicting
+    /// resource. Used only to make an opportunistic holder yield at its TTL.
+    fn higher_ranked_waiter_conflicts(
+        &self,
+        tx: &Transaction,
+        resources: &[Resource],
+        now: f64,
+    ) -> Result<bool> {
+        let mut stmt = tx.prepare(
+            "SELECT resources, pid, pid_start, class
+             FROM waiters WHERE host_name = ?1 AND expires_at > ?2",
+        )?;
+        let rows = stmt.query_map(params![self.host, now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<u32>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (resources_raw, pid, pid_start, class_raw) = row?;
+            let class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            if class == LeaseClass::Opportunistic {
+                continue;
+            }
+            let alive = match pid {
+                Some(pid) => process::is_alive(pid, pid_start.as_deref()),
+                None => true,
+            };
+            if !alive {
+                continue;
+            }
+            let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
+                continue;
+            };
+            if resources.iter().any(|a| {
+                other
+                    .iter()
+                    .any(|b| a.conflicts_with(b, self.case_insensitive()))
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn update_lease_meta(&self, lease_id: &str, patch: serde_json::Value) -> Result<()> {
@@ -876,16 +1236,19 @@ impl Store {
 
     pub fn waiters(&self) -> Result<Vec<Waiter>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, agent, resources, requested_at, expires_at FROM waiters WHERE host_name = ?1 ORDER BY requested_at ASC",
+            "SELECT id, agent, resources, requested_at, expires_at, class
+             FROM waiters WHERE host_name = ?1 ORDER BY requested_at ASC",
         )?;
         let rows = stmt.query_map(params![self.host], |row| {
             let raw: String = row.get(2)?;
+            let class_raw: String = row.get(5)?;
             Ok(Waiter {
                 id: row.get(0)?,
                 agent: row.get(1)?,
                 resources: serde_json::from_str(&raw).unwrap_or_default(),
                 requested_at: row.get(3)?,
                 expires_at: row.get(4)?,
+                class: LeaseClass::parse(&class_raw).unwrap_or_default(),
             })
         })?;
         Ok(rows.filter_map(std::result::Result::ok).collect())
@@ -897,6 +1260,138 @@ impl Store {
             .query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         Ok(value)
     }
+
+    /// Effective schema version, detected by column presence rather than the
+    /// `user_version` marker (an old binary rewrites that marker to 1).
+    pub fn schema_version(&self) -> Result<u32> {
+        Ok(if schema_current(&self.conn)? {
+            SCHEMA_VERSION
+        } else {
+            1
+        })
+    }
+}
+
+const SCHEMA_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS leases (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    display TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    exact INTEGER NOT NULL DEFAULT 0,
+    host TEXT,
+    proto TEXT,
+    meta TEXT NOT NULL,
+    pid INTEGER,
+    pid_start TEXT,
+    host_name TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    heartbeat_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    class TEXT NOT NULL DEFAULT 'normal',
+    CONSTRAINT leases_class_chk CHECK (class IN ('resident','normal','opportunistic'))
+);
+CREATE INDEX IF NOT EXISTS leases_group ON leases(group_id);
+CREATE INDEX IF NOT EXISTS leases_kind_key ON leases(kind, key);
+CREATE INDEX IF NOT EXISTS leases_host ON leases(host_name);
+
+CREATE TABLE IF NOT EXISTS waiters (
+    id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    resources TEXT NOT NULL,
+    host_name TEXT NOT NULL,
+    pid INTEGER,
+    pid_start TEXT,
+    requested_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    class TEXT NOT NULL DEFAULT 'normal',
+    CONSTRAINT waiters_class_chk CHECK (class IN ('resident','normal','opportunistic'))
+);
+CREATE INDEX IF NOT EXISTS waiters_host ON waiters(host_name, requested_at);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    agent TEXT,
+    lease_id TEXT,
+    resources TEXT,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+"#;
+
+/// Feature-detected migration: the presence of the `class` columns and their
+/// CHECK constraints, not `PRAGMA user_version`, is the source of truth.
+/// Writes only when the schema is stale, so a current database can be opened
+/// read-only.
+fn migrate_conn(conn: &Connection) -> Result<()> {
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::Env(format!(
+            "lease database schema version {version} is newer than this binary supports ({SCHEMA_VERSION})"
+        )));
+    }
+    if schema_current(conn)? {
+        return Ok(());
+    }
+
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA_DDL)?;
+    if !column_exists(&tx, "leases", "class")? {
+        tx.execute_batch("ALTER TABLE leases ADD COLUMN class TEXT NOT NULL DEFAULT 'normal'")?;
+    }
+    if !column_exists(&tx, "waiters", "class")? {
+        tx.execute_batch("ALTER TABLE waiters ADD COLUMN class TEXT NOT NULL DEFAULT 'normal'")?;
+    }
+    if !constraint_exists(&tx, "leases", "leases_class_chk")? {
+        tx.execute_batch(
+            "ALTER TABLE leases ADD CONSTRAINT leases_class_chk
+             CHECK (class IN ('resident','normal','opportunistic'))",
+        )?;
+    }
+    if !constraint_exists(&tx, "waiters", "waiters_class_chk")? {
+        tx.execute_batch(
+            "ALTER TABLE waiters ADD CONSTRAINT waiters_class_chk
+             CHECK (class IN ('resident','normal','opportunistic'))",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn schema_current(conn: &Connection) -> Result<bool> {
+    Ok(column_exists(conn, "leases", "class")?
+        && column_exists(conn, "waiters", "class")?
+        && constraint_exists(conn, "leases", "leases_class_chk")?
+        && constraint_exists(conn, "waiters", "waiters_class_chk")?)
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn constraint_exists(conn: &Connection, table: &str, constraint: &str) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(sql.map(|sql| sql.contains(constraint)).unwrap_or(false))
 }
 
 enum TryClaim {
@@ -904,13 +1399,23 @@ enum TryClaim {
     Blocked {
         conflicts: Vec<Conflict>,
         earlier_waiter: bool,
+        precedence: bool,
+        superseded: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaiterPrecedence {
+    None,
+    SameRankEarlier,
+    HigherRank,
 }
 
 fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
     let kind_raw: String = row.get(3)?;
     let mode_raw: String = row.get(6)?;
     let meta_raw: String = row.get(10)?;
+    let class_raw: String = row.get(17)?;
     Ok(Lease {
         id: row.get(0)?,
         group_id: row.get(1)?,
@@ -919,6 +1424,7 @@ fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
         key: row.get(4)?,
         display: row.get(5)?,
         mode: Mode::parse(&mode_raw).unwrap_or(Mode::Exclusive),
+        class: LeaseClass::parse(&class_raw).unwrap_or_default(),
         exact: row.get::<_, i64>(7)? != 0,
         host: row.get(8)?,
         proto: row.get(9)?,
@@ -963,3 +1469,156 @@ fn set_private_file(path: &Path) {
 fn set_private_dir(_path: &Path) {}
 #[cfg(not(unix))]
 fn set_private_file(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::OpenFlags;
+
+    const V1_SCHEMA: &str = r#"
+    CREATE TABLE leases (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        display TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        exact INTEGER NOT NULL DEFAULT 0,
+        host TEXT,
+        proto TEXT,
+        meta TEXT NOT NULL,
+        pid INTEGER,
+        pid_start TEXT,
+        host_name TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        heartbeat_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    );
+    CREATE TABLE waiters (
+        id TEXT PRIMARY KEY,
+        agent TEXT NOT NULL,
+        resources TEXT NOT NULL,
+        host_name TEXT NOT NULL,
+        pid INTEGER,
+        pid_start TEXT,
+        requested_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    );
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        kind TEXT NOT NULL,
+        agent TEXT,
+        lease_id TEXT,
+        resources TEXT,
+        detail TEXT
+    );
+    PRAGMA user_version = 1;
+    "#;
+
+    fn v1_connection() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V1_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO leases (id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at)
+             VALUES ('lease-1', 'group-1', 'agent:a', 'name', 'k', 'name:k', 'exclusive', 0, NULL, NULL, '{}', NULL, NULL, 'host', 1.0, 1.0, 9999999999.0)",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn class_rank_and_roundtrip() {
+        for raw in ["resident", "normal", "opportunistic"] {
+            let class = LeaseClass::parse(raw).unwrap();
+            assert_eq!(class.as_str(), raw);
+        }
+        assert_eq!(LeaseClass::parse("RESIDENT"), Some(LeaseClass::Resident));
+        assert_eq!(LeaseClass::parse("bogus"), None);
+        assert!(LeaseClass::Resident.rank() < LeaseClass::Normal.rank());
+        assert!(LeaseClass::Normal.rank() < LeaseClass::Opportunistic.rank());
+        assert_eq!(LeaseClass::default(), LeaseClass::Normal);
+    }
+
+    #[test]
+    fn migration_from_v1_adds_class_and_defaults_normal() {
+        let conn = v1_connection();
+        migrate_conn(&conn).unwrap();
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(schema_current(&conn).unwrap());
+
+        let class: String = conn
+            .query_row("SELECT class FROM leases WHERE id = 'lease-1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(class, "normal");
+
+        // Old-binary INSERT shape (omits class) still works and defaults.
+        conn.execute(
+            "INSERT INTO leases (id, group_id, agent, kind, key, display, mode, exact, meta, host_name, created_at, heartbeat_at, expires_at)
+             VALUES ('lease-2', 'group-2', 'agent:b', 'name', 'j', 'name:j', 'exclusive', 0, '{}', 'host', 1.0, 1.0, 9999999999.0)",
+            [],
+        )
+        .unwrap();
+        let class: String = conn
+            .query_row("SELECT class FROM leases WHERE id = 'lease-2'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(class, "normal");
+
+        // CHECK constraint rejects an unknown class.
+        let bogus = conn.execute(
+            "INSERT INTO leases (id, group_id, agent, kind, key, display, mode, exact, meta, host_name, created_at, heartbeat_at, expires_at, class)
+             VALUES ('lease-3', 'group-3', 'agent:c', 'name', 'h', 'name:h', 'exclusive', 0, '{}', 'host', 1.0, 1.0, 9999999999.0, 'bogus')",
+            [],
+        );
+        assert!(
+            bogus.is_err(),
+            "CHECK constraint did not reject a bogus class"
+        );
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_ignores_reset_version_marker() {
+        let conn = v1_connection();
+        migrate_conn(&conn).unwrap();
+        // An old binary rewrites the marker to 1; column presence must win.
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        migrate_conn(&conn).unwrap();
+        migrate_conn(&conn).unwrap();
+        assert!(schema_current(&conn).unwrap());
+    }
+
+    #[test]
+    fn migration_refuses_newer_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(migrate_conn(&conn).is_err());
+    }
+
+    #[test]
+    fn current_schema_opens_read_only_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrate_conn(&conn).unwrap();
+        }
+        let read_only = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        migrate_conn(&read_only).unwrap();
+        assert!(schema_current(&read_only).unwrap());
+    }
+}

@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::identity::Agent;
 use crate::process;
 use crate::resource::{Kind, Mode, Resource};
-use crate::store::{ClaimRequest, Store};
+use crate::store::{ClaimRequest, LeaseClass, Store};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GitInfo {
@@ -124,9 +124,11 @@ pub fn run_git(store: &Store, agent: &Agent, args: Vec<OsString>) -> Result<i32>
         let case_insensitive = store.config().paths.is_case_insensitive();
         // A session may hold a shared claim (for example refs:ro). A mutating
         // git command needs exclusivity; drop only this agent's conflicting
-        // shared leases and let the atomic claim arbitrate the upgrade.
+        // shared leases and let the atomic claim arbitrate the upgrade. A
+        // resident lease is never dropped here: git stays class-normal and
+        // cannot displace a protected holder.
         for lease in own.iter() {
-            if lease.mode != Mode::Shared {
+            if lease.mode != Mode::Shared || lease.class == LeaseClass::Resident {
                 continue;
             }
             if needed
@@ -170,6 +172,7 @@ pub fn run_git(store: &Store, agent: &Agent, args: Vec<OsString>) -> Result<i32>
             let result = store.claim(ClaimRequest {
                 agent: agent.id.clone(),
                 resources: Resource::dedupe(with_meta),
+                class: LeaseClass::Normal,
                 ttl: store.config().defaults.git_lease_ttl,
                 wait,
                 reason: format!("git {subcommand}"),
@@ -198,7 +201,7 @@ pub fn run_git(store: &Store, agent: &Agent, args: Vec<OsString>) -> Result<i32>
         }
     }
     if let Some(group) = acquired {
-        if let Err(err) = store.release(&group, &agent.id, false) {
+        if let Err(err) = store.release(&group, &agent.id, false, false) {
             eprintln!("arbiter: warning: could not release git lease: {err}");
         }
     }

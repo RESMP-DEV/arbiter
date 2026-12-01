@@ -9,10 +9,11 @@ use crate::config::{Config, RepoConfig};
 use crate::error::{Error, Result};
 use crate::gitguard::{self, GitInfo};
 use crate::identity;
+use crate::process;
 use crate::resource::{Kind, Mode, Resource};
 use crate::scan::{self, ScanOptions};
 use crate::service;
-use crate::store::{ClaimRequest, Lease, Store};
+use crate::store::{ClaimRequest, Lease, LeaseClass, Store};
 use crate::supervisor::{self, RunOptions};
 use crate::util;
 
@@ -43,6 +44,16 @@ pub enum Command {
         resources: Vec<String>,
         #[arg(long, help = "Default mode for path/refs claims: shared or exclusive")]
         mode: Option<String>,
+        #[arg(
+            long,
+            help = "Lease class: resident, normal, or opportunistic (default: normal)"
+        )]
+        class: Option<String>,
+        #[arg(
+            long,
+            help = "Bind the lease to an existing holder process by PID (reaped when it dies)"
+        )]
+        pid: Option<u32>,
         #[arg(long, help = "Lease lifetime, e.g. 30m")]
         ttl: Option<String>,
         #[arg(long, help = "Queue for up to this long instead of failing")]
@@ -59,6 +70,11 @@ pub enum Command {
         mine: bool,
         #[arg(long, help = "Operator override; ignores ownership checks")]
         force: bool,
+        #[arg(
+            long,
+            help = "Also release resident leases (operator override; required with --force)"
+        )]
+        include_resident: bool,
     },
     /// Extend a lease group
     Renew {
@@ -84,6 +100,11 @@ pub enum Command {
         read_only: bool,
         #[arg(long = "claim", help = "Additional resource to claim")]
         claims: Vec<String>,
+        #[arg(
+            long,
+            help = "Lease class: resident, normal, or opportunistic (default: normal)"
+        )]
+        class: Option<String>,
         #[arg(long)]
         ttl: Option<String>,
         #[arg(long)]
@@ -183,6 +204,8 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Command::Claim {
             resources,
             mode,
+            class,
+            pid,
             ttl,
             wait,
             reason,
@@ -200,27 +223,52 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 return Err(Error::Usage("claim requires at least one resource".into()));
             }
             parsed = Resource::dedupe(parsed);
-            let ttl = parse_ttl(ttl.as_deref(), config.defaults.ttl)?;
+            let class = parse_class(class.as_deref())?;
+            let holder_pid = match pid {
+                Some(pid) => {
+                    let start = process::proc_start(pid).ok_or_else(|| {
+                        Error::Usage(format!(
+                            "pid {pid} is not running; --pid must name a live process"
+                        ))
+                    })?;
+                    Some((pid, start))
+                }
+                None => None,
+            };
+            if class == LeaseClass::Resident && holder_pid.is_none() && ttl.is_none() {
+                return Err(Error::Usage(
+                    "--class resident requires --pid or an explicit --ttl".into(),
+                ));
+            }
+            let default_ttl = match class {
+                LeaseClass::Resident if holder_pid.is_some() => LeaseClass::Resident.default_ttl(),
+                LeaseClass::Opportunistic => LeaseClass::Opportunistic.default_ttl(),
+                _ => config.defaults.ttl,
+            };
+            let ttl = parse_ttl(ttl.as_deref(), default_ttl)?;
             let wait = parse_ttl(wait.as_deref(), config.defaults.wait)?;
             let result = store.claim(ClaimRequest {
                 agent: agent.id.clone(),
                 resources: parsed.clone(),
+                class,
                 ttl,
                 wait,
                 reason,
-                pid: None,
+                pid: holder_pid,
                 agent_pid: Some((agent.pid, agent.pid_start.clone().unwrap_or_default())),
                 command: Some("arbiter claim".into()),
             })?;
             if json {
                 print_json(&serde_json::json!({
+                    "schema_version": 2,
                     "group_id": result.group_id,
                     "agent": agent.id,
+                    "class": class.as_str(),
                     "waited_secs": result.waited.as_secs_f64(),
                     "leases": result.leases,
                 }))?;
             } else {
-                println!("claimed group {}", result.group_id);
+                println!("claimed group {} [{}]", result.group_id, class.as_str());
                 for lease in &result.leases {
                     println!("  {} [{}]", lease.resource(), lease.mode);
                 }
@@ -236,6 +284,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             all,
             mine,
             force,
+            include_resident,
         } => {
             let store = Store::open(config.clone())?;
             if all {
@@ -248,18 +297,22 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 let leases = store.active()?;
                 let mut groups = std::collections::BTreeSet::new();
                 for lease in &leases {
+                    // N4: --all --force skips resident groups by default.
+                    if !include_resident && lease.class == LeaseClass::Resident {
+                        continue;
+                    }
                     groups.insert(lease.group_id.clone());
                 }
                 let mut released = Vec::new();
                 for group in groups {
-                    if let Ok(mut leases) = store.release(&group, &agent.id, true) {
+                    if let Ok(mut leases) = store.release(&group, &agent.id, true, true) {
                         released.append(&mut leases);
                     }
                 }
                 return output_release(&released, json);
             }
             if mine {
-                let released = store.release_mine(&agent.id)?;
+                let released = store.release_mine(&agent.id, include_resident)?;
                 return output_release(&released, json);
             }
             if targets.is_empty() {
@@ -269,7 +322,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             }
             let mut released = Vec::new();
             for target in targets {
-                let mut leases = store.release(&target, &agent.id, force)?;
+                let mut leases = store.release(&target, &agent.id, force, include_resident)?;
                 released.append(&mut leases);
             }
             output_release(&released, json)
@@ -313,6 +366,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             let waiters = store.waiters()?;
             if json {
                 print_json(&serde_json::json!({
+                    "schema_version": 2,
                     "leases": filtered,
                     "waiters": waiters,
                 }))?;
@@ -330,14 +384,18 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             let conflicts = store.check(&parsed)?;
             if conflicts.is_empty() {
                 if json {
-                    print_json(&serde_json::json!({ "free": true, "resources": parsed }))?;
+                    print_json(
+                        &serde_json::json!({ "schema_version": 2, "free": true, "resources": parsed }),
+                    )?;
                 } else {
                     println!("free");
                 }
                 Ok(0)
             } else {
                 if json {
-                    print_json(&serde_json::json!({ "free": false, "conflicts": conflicts }))?;
+                    print_json(
+                        &serde_json::json!({ "schema_version": 2, "free": false, "conflicts": conflicts }),
+                    )?;
                     return Ok(3);
                 }
                 Err(Error::Conflict(
@@ -353,12 +411,14 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             auto,
             read_only,
             claims,
+            class,
             ttl,
             wait,
             reason,
             command,
         } => {
             let store = Store::open(config.clone())?;
+            let class = parse_class(class.as_deref())?;
             let mut resources = parse_resources(&claims, &config, &cwd, None)?;
             enrich_worktree_metadata(&mut resources, &config);
             if auto {
@@ -370,13 +430,19 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                     "run requires --auto or at least one --claim".into(),
                 ));
             }
-            let ttl = parse_ttl(ttl.as_deref(), config.defaults.ttl)?;
+            let default_ttl = match class {
+                LeaseClass::Resident => LeaseClass::Resident.default_ttl(),
+                LeaseClass::Opportunistic => LeaseClass::Opportunistic.default_ttl(),
+                LeaseClass::Normal => config.defaults.ttl,
+            };
+            let ttl = parse_ttl(ttl.as_deref(), default_ttl)?;
             let wait = parse_ttl(wait.as_deref(), config.defaults.wait)?;
             let code = supervisor::run(
                 &store,
                 RunOptions {
                     command,
                     claims: Resource::dedupe(resources),
+                    class,
                     agent: agent.id.clone(),
                     agent_pid: Some((agent.pid, agent.pid_start.clone().unwrap_or_default())),
                     ttl,
@@ -592,7 +658,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
 
 fn output_release(released: &[Lease], json: bool) -> Result<i32> {
     if json {
-        print_json(&serde_json::json!({ "released": released }))?;
+        print_json(&serde_json::json!({ "schema_version": 2, "released": released }))?;
     } else if released.is_empty() {
         println!("nothing to release");
     } else {
@@ -617,16 +683,17 @@ fn print_status(leases: &[Lease], waiters: &[crate::store::Waiter], now: f64) {
         println!("no active leases");
     } else {
         println!(
-            "{:<9} {:<28} {:<40} {:<8} {:<8} {:<8} REASON",
-            "GROUP", "AGENT", "RESOURCE", "MODE", "PID", "EXPIRES"
+            "{:<9} {:<28} {:<40} {:<8} {:<13} {:<8} {:<8} REASON",
+            "GROUP", "AGENT", "RESOURCE", "MODE", "CLASS", "PID", "EXPIRES"
         );
         for lease in leases {
             println!(
-                "{:<9} {:<28} {:<40} {:<8} {:<8} {:<8} {}",
+                "{:<9} {:<28} {:<40} {:<8} {:<13} {:<8} {:<8} {}",
                 &lease.group_id[..8.min(lease.group_id.len())],
                 util::truncate(&lease.agent, 28),
                 util::truncate(&lease.display, 40),
                 lease.mode.as_str(),
+                lease.class.as_str(),
                 lease
                     .pid
                     .map(|pid| pid.to_string())
@@ -644,8 +711,9 @@ fn print_status(leases: &[Lease], waiters: &[crate::store::Waiter], now: f64) {
         println!("\nWAITERS ({})", waiters.len());
         for waiter in waiters {
             println!(
-                "  {:<28} {} resources, expires in {}",
+                "  {:<28} {:<13} {} resources, expires in {}",
                 waiter.agent,
+                waiter.class.as_str(),
                 waiter.resources.len(),
                 util::format_age((waiter.expires_at - now).max(0.0))
             );
@@ -726,6 +794,17 @@ fn parse_ttl(raw: Option<&str>, default: Duration) -> Result<Duration> {
     }
 }
 
+fn parse_class(raw: Option<&str>) -> Result<LeaseClass> {
+    match raw {
+        Some(raw) => LeaseClass::parse(raw).ok_or_else(|| {
+            Error::Usage(format!(
+                "unknown class {raw:?}; expected resident, normal, or opportunistic"
+            ))
+        }),
+        None => Ok(LeaseClass::Normal),
+    }
+}
+
 pub fn auto_claims(config: &Config, cwd: &Path, read_only: bool) -> Result<Vec<Resource>> {
     let Some(git) = gitguard::real_git(config).ok() else {
         return Ok(vec![path_resource(config, cwd, read_only)?]);
@@ -792,11 +871,13 @@ struct DoctorReport {
     state_dir: String,
     database: String,
     database_check: String,
+    db_schema_version: u32,
     config: String,
     git: Option<String>,
     launchctl: bool,
     shim_active: bool,
     active_leases: usize,
+    resident_leases: usize,
     waiters: usize,
     ok: bool,
     warnings: Vec<String>,
@@ -837,11 +918,17 @@ fn doctor(config: &Config, json: bool) -> Result<i32> {
     }
     let active = store.active()?;
     let waiters = store.waiters()?;
+    let db_schema_version = store.schema_version()?;
+    let resident_leases = active
+        .iter()
+        .filter(|lease| lease.class == LeaseClass::Resident)
+        .count();
     let ok = quick == "ok";
     let report = DoctorReport {
         state_dir: state_dir.display().to_string(),
         database: store.path().display().to_string(),
         database_check: quick,
+        db_schema_version,
         config: util::config_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "?".into()),
@@ -849,6 +936,7 @@ fn doctor(config: &Config, json: bool) -> Result<i32> {
         launchctl,
         shim_active,
         active_leases: active.len(),
+        resident_leases,
         waiters: waiters.len(),
         ok,
         warnings,
@@ -858,8 +946,8 @@ fn doctor(config: &Config, json: bool) -> Result<i32> {
     } else {
         println!("state dir:   {}", report.state_dir);
         println!(
-            "database:    {} ({})",
-            report.database, report.database_check
+            "database:    {} ({}, schema v{})",
+            report.database, report.database_check, report.db_schema_version
         );
         println!("config:      {}", report.config);
         println!(
@@ -869,8 +957,8 @@ fn doctor(config: &Config, json: bool) -> Result<i32> {
         println!("launchctl:   {}", report.launchctl);
         println!("git shim:    {}", report.shim_active);
         println!(
-            "leases:      {} active, {} waiter(s)",
-            report.active_leases, report.waiters
+            "leases:      {} active ({} resident), {} waiter(s)",
+            report.active_leases, report.resident_leases, report.waiters
         );
         if report.warnings.is_empty() {
             println!("environment: ok");

@@ -12,12 +12,13 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::process;
 use crate::resource::Resource;
-use crate::store::{ClaimRequest, Store};
+use crate::store::{ClaimRequest, LeaseClass, Store};
 use crate::util;
 
 pub struct RunOptions {
     pub command: Vec<std::ffi::OsString>,
     pub claims: Vec<Resource>,
+    pub class: LeaseClass,
     pub agent: String,
     pub agent_pid: Option<(u32, String)>,
     pub ttl: Duration,
@@ -34,6 +35,7 @@ pub fn run(store: &Store, options: RunOptions) -> Result<i32> {
     let result = store.claim(ClaimRequest {
         agent: options.agent.clone(),
         resources: claims.clone(),
+        class: options.class,
         ttl: options.ttl,
         wait: options.wait,
         reason: options.reason.clone(),
@@ -86,7 +88,7 @@ pub fn run(store: &Store, options: RunOptions) -> Result<i32> {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let _ = store.release(&group_id, &options.agent, false);
+            let _ = store.release(&group_id, &options.agent, false, false);
             return Err(Error::Failed(format!(
                 "cannot execute {}: {err}",
                 options.command[0].to_string_lossy()
@@ -94,10 +96,37 @@ pub fn run(store: &Store, options: RunOptions) -> Result<i32> {
         }
     };
     let child_pid = child.id();
-    if let Some(start) = process::proc_start(child_pid) {
-        if let Err(err) = store.attach_pid(&group_id, child_pid, &start) {
-            eprintln!("arbiter: warning: could not attach pid to lease: {err}");
+    let attach_error: Option<String> = match process::proc_start(child_pid) {
+        Some(start) => store
+            .attach_pid(&group_id, child_pid, &start)
+            .err()
+            .map(|err| err.to_string()),
+        None => Some("process start time unavailable".to_string()),
+    };
+    if let Some(reason) = attach_error {
+        if options.class == LeaseClass::Resident {
+            // A resident lease without a bound holder pid could only expire
+            // on TTL while the child kept running. Fail closed: stop the child
+            // we just spawned, release the group, and report the loss.
+            let _ = store.log_event(
+                "lease.lost",
+                Some(&options.agent),
+                Some(&group_id),
+                Some(&claims),
+                Some(serde_json::json!({
+                    "reason": "pid_attach_failed",
+                    "pid": child_pid,
+                    "error": reason,
+                })),
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = store.release(&group_id, &options.agent, false, false);
+            return Err(Error::Failed(format!(
+                "resident lease requires a bound holder pid; refusing to run unsupervised ({reason})"
+            )));
         }
+        eprintln!("arbiter: warning: could not attach pid to lease: {reason}");
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -139,7 +168,7 @@ pub fn run(store: &Store, options: RunOptions) -> Result<i32> {
     }
     let _ = heartbeat.join();
 
-    let release_result = store.release(&group_id, &options.agent, false);
+    let release_result = store.release(&group_id, &options.agent, false, false);
     let code = match &status {
         Ok(status) => status
             .code()
@@ -176,8 +205,10 @@ fn spawn_heartbeat(
     thread::spawn(move || {
         let interval = (ttl / 4).clamp(Duration::from_secs(2), Duration::from_secs(30));
         let Ok(store) = Store::open(config) else {
+            eprintln!("arbiter: warning: heartbeat could not open the lease store");
             return;
         };
+        let mut warned = false;
         while !stop.load(Ordering::SeqCst) {
             let mut slept = Duration::ZERO;
             while slept < interval && !stop.load(Ordering::SeqCst) {
@@ -188,8 +219,28 @@ fn spawn_heartbeat(
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            if store.renew(&group_id, &agent, ttl).is_err() {
-                break;
+            match store.renew(&group_id, &agent, ttl) {
+                Ok(_) => warned = false,
+                Err(err) => {
+                    // Retry instead of silently dropping protection. Log and
+                    // warn once per failure streak; a resident lease with a
+                    // live holder is not reaped on TTL expiry, so the retry
+                    // can still recover.
+                    if !warned {
+                        eprintln!("arbiter: warning: lease renewal failed (will retry): {err}");
+                        let _ = store.log_event(
+                            "lease.lost",
+                            Some(&agent),
+                            Some(&group_id),
+                            None,
+                            Some(serde_json::json!({
+                                "reason": "renew_failed",
+                                "error": err.to_string(),
+                            })),
+                        );
+                        warned = true;
+                    }
+                }
             }
         }
     })

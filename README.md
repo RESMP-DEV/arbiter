@@ -82,12 +82,12 @@ Values named `ro`, `rw`, `shared`, `exclusive`, or `exact` are treated as modifi
 ## Commands
 
 ```text
-arbiter claim <resource>... [--mode shared|exclusive] [--ttl 30m] [--wait 5m] [--reason TEXT]
-arbiter release <group|lease>... | --mine | --all --force
+arbiter claim <resource>... [--mode shared|exclusive] [--class resident|normal|opportunistic] [--pid PID] [--ttl 30m] [--wait 5m] [--reason TEXT]
+arbiter release <group|lease>... | --mine | --all --force [--include-resident]
 arbiter renew <group>... [--ttl]
 arbiter status [--here] [--json]
 arbiter check <resource>...              # exit 3 if held
-arbiter run [--auto] [--read-only] [--claim RES]... -- CMD...
+arbiter run [--auto] [--read-only] [--class resident|normal|opportunistic] [--claim RES]... -- CMD...
 arbiter scan [--root PATH]... [--check] [--strict] [--all-ports] [--json]
 arbiter doctor [--json]
 arbiter git -- <git args>
@@ -99,6 +99,10 @@ arbiter shim install --dir ~/.local/bin | status | uninstall --path ...
 ```
 
 Exit codes: `0` success, `2` usage, `3` conflict or guard denial, `4` wait timeout, `5` operation failed or not owner, `6` environment/config.
+
+### Lease classes
+
+`--class` sets protection and admission precedence for the whole claim group; it never evicts a holder. Classes are `resident` (long-lived protected work), `normal` (the default for every existing invocation), and `opportunistic` (best-effort work that yields). Waiters are ordered `resident` > `normal` > `opportunistic`, FIFO within a class; a queued opportunistic waiter is superseded when a resident or normal demand arrives, and an opportunistic holder's renewal is refused while a higher-class waiter is queued. A resident claim needs `--pid` or an explicit `--ttl`; `release --force` and `release --mine` skip resident leases unless `--include-resident` is passed.
 
 ## What is enforced
 
@@ -147,7 +151,7 @@ arbiter service restart com.kearm.ccr-rust --wait 5m
 
 - Daemonless SQLite WAL store; `BEGIN IMMEDIATE` for every claim.
 - Leases carry holder PID and process start time; dead holders are reaped immediately, and TTL covers crashes that leave no PID.
-- FIFO waiters instead of polling barges.
+- Class-ordered waiters (`resident` > `normal` > `opportunistic`), FIFO within a class, instead of polling barges.
 - Path overlap and case folding are filesystem-aware.
 - Claims never delete locks, kill processes, or remove worktrees. Detection is read-only.
 - JSON output on every inspection command.

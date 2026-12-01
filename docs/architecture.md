@@ -36,13 +36,14 @@ The design is deliberately daemonless. A local SQLite database in WAL mode, writ
 
 1. **One writer, atomic claims.** All lease mutations go through `Store` and a single SQLite transaction. No JSON sidecar state.
 2. **Dead-holder reaping is mandatory.** Every transaction reaps leases whose holder PID is gone and waiters whose deadline passed.
-3. **Claims never repair.** Detection may recommend removing a stale lock; it must not remove one.
+3. **Claims never repair or displace.** Detection may recommend removing a stale lock; it must not remove one. A claim never deletes or shortens a holder's lease, whatever its class.
 4. **Worktree claims are exact.** `worktree:<path>` covers only that path. Path claims still cover descendants.
 5. **Sessions do not hold refs.** Refs are claimed for the duration of a ref-mutating command, avoiding shared-to-exclusive upgrades.
 6. **Commit verifies branch.** A branch change after claim is a conflict, not a warning.
 7. **Exit codes are stable.** 3 means conflict or guard denial; scripts depend on it.
 8. **JSON is a public surface.** Field renames require a schema version bump.
 9. **No network.** The tool does not listen on a socket.
+10. **Class is precedence, not eviction.** `resident` and `opportunistic` order admission and protection only. No class ever authorises removing, shortening, or displacing a holder; the no-eviction invariant is checked inside `Store::try_claim`.
 
 ## Deadlock resistance
 
@@ -51,7 +52,7 @@ Nothing here is an up-front anti-deadlock design. Every mechanism below exists b
 - **No coordinator process.** Lease state is a SQLite database in WAL mode; every command opens it for one `BEGIN IMMEDIATE` transaction and exits. A crashed agent leaves rows, not a dead server that everyone else blocks on, and recovery is the next transaction's reaper rather than a human restarting a service.
 - **Dead holders cannot pin resources.** Leases carry holder PID and process start time, and every transaction reaps leases whose holder is gone (contract 2); TTL bounds the rest. The classic fleet failure — a crashed agent holds the lease everyone else waits on — terminates in bounded time with no operator action.
 - **No upgrade deadlocks.** Sessions never hold a long-lived shared refs lease that later needs upgrading to exclusive; ref mutation is claimed for exactly the duration of the mutating command (contract 5). The shared-to-exclusive upgrade cycle, a standard reader-writer deadlock, cannot form.
-- **No barging.** Waiters are FIFO: a released lease goes to the longest waiter, so sustained contention degrades to queueing instead of livelock.
+- **No barging.** Waiters are ordered by class rank (`resident` before `normal` before `opportunistic`), then FIFO within a class. A released lease goes to the highest-ranked longest waiter, so sustained contention degrades to queueing instead of livelock. A zero-wait claim may still barge an equal-rank waiter, but never a higher-ranked one.
 - **Granularity matches contention.** Worktree claims are exact to the checkout, so agents on one repository contend only when they truly share a checkout; sibling worktrees never serialize behind a repo-global lock.
 - **The tool cannot wedge the machine.** Detection is read-only and claims never delete locks, kill processes, or remove worktrees (contract 3). The coordinator has no action that can deadlock the resources it coordinates.
 - **No circular wait across concerns.** The ccr-rust router owns model admission; Arbiter owns machine resources. Neither holds one while waiting on the other, and neither embeds the other's state.
@@ -155,6 +156,56 @@ wiki content.
 and not a reproducible-build claim; the polish audit's remaining items
 (sample outputs, doctor documentation, Linux service restarts, upgrade
 guidance) are accepted gaps.
+
+### 2026-11-30: lease classes and the no-eviction invariant
+
+**Objective.** Make resident protection representable and explicit without
+turning Arbiter into a preemption tool. Classes are protection and admission
+precedence only; no class ever evicts a holder, and existing claims keep
+today's behaviour by defaulting to `normal`.
+
+**Changes.** `LeaseClass` (`resident` > `normal` > `opportunistic`) is stored
+on every lease and waiter and carried by `claim`, `run`, `status`, `check`,
+`release`, and JSON schema v2. Migration is feature-detected by column and
+CHECK presence, not by `PRAGMA user_version`, because an old binary rewrites
+that marker to 1; a current database opens read-only without writing. Waiter
+admission is class-aware with FIFO inside a class, queued opportunistic
+waiters are superseded by a resident or normal demand, and a zero-wait claim
+is refused with `waiter_precedence` when it would barge a higher-ranked
+waiter. An opportunistic holder's `renew` is refused with `yielded` while a
+resident or normal waiter is queued for the same resource. `release --force`
+and `release --mine` skip resident leases unless `--include-resident` is
+passed. The reaper keeps a resident lease with a live bound holder past its
+TTL; a resident lease with no bound PID still expires. `arbiter run --class
+resident` fails closed when the child PID cannot be attached, and the
+heartbeat retries renewal instead of stopping on the first error.
+
+**No-eviction invariant.** For any resident lease `L` and any claim `R`,
+executing `R` never transitions `L` to released and never shortens
+`L.expires_at`. `Store::try_claim` snapshots every holder after the reaper,
+inserts the new group, and verifies the snapshot is intact in the same
+transaction. Waiter supersession deletes waiter rows only. The remaining
+class-independent loss paths are liveness/expiry reaping, explicit operator
+`--force --include-resident`, and an old pre-v2 binary's `release --all
+--force`; the last is a deployment-ordering hazard, not a claim path.
+
+**Verification.** `cargo test` passes 31 unit tests and 36 of 38 integration
+tests; the two failures (`git_clean_refuses_a_live_agent_in_the_worktree`,
+`scan_detects_two_live_sessions_in_one_worktree`) are pre-existing sandbox
+failures on untouched HEAD because `/bin/ps` is setuid and process-table
+enumeration is denied. `cargo fmt --check` and `cargo clippy --all-targets
+-- -D warnings` pass. New tests cover no-eviction, shared coexistence,
+waiter supersession and ordering, zero-wait precedence, opportunistic yield,
+resident TTL protection, opportunistic expiry, release gating, class
+validation, JSON v2, resident `run` PID binding, and v1 migration.
+
+**Non-claims.** The suite does not prove behaviour against agents that bypass
+Arbiter, cross-host precedence, or live launchd restarts. A resident manual
+claim with `pid = NULL` still expires at its TTL; only `--pid` or `arbiter
+run` binds liveness. A resident launchd service that holds no `service:`
+claim can still be restarted by the service protocol, which is outside the
+claim path. `just check` cannot exit 0 in this sandbox for the two
+process-table tests above.
 
 ## Next gates
 

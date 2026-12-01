@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::identity::Agent;
 use crate::process;
 use crate::resource::{Kind, Mode, Resource};
-use crate::store::{ClaimRequest, Store};
+use crate::store::{ClaimRequest, LeaseClass, Store};
 use crate::util;
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,6 +92,7 @@ pub fn restart(
     let result = store.claim(ClaimRequest {
         agent: agent.id.clone(),
         resources: Resource::dedupe(claims.clone()),
+        class: LeaseClass::Normal,
         ttl: Duration::from_secs(10 * 60),
         wait,
         reason: format!("restart service {label}"),
@@ -102,7 +103,7 @@ pub fn restart(
     let group_id = result.group_id.clone();
 
     let outcome = restart_locked(&config, &launchd_label, before_pid, health_timeout);
-    let release = store.release(&group_id, &agent.id, false);
+    let release = store.release(&group_id, &agent.id, false, false);
     match outcome {
         Ok((after_pid, idle_waited, health_ok)) => {
             let _ = store.log_event(

@@ -728,3 +728,660 @@ health_timeout = "2s"
     assert!(invocation_lines[2].ends_with("/demo"));
     assert_eq!(fixture.lease_count(), 0);
 }
+
+fn wait_until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "condition was not met before the deadline"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn waiter_count(fixture: &Fixture) -> usize {
+    fixture.status()["waiters"]
+        .as_array()
+        .map(|waiters| waiters.len())
+        .unwrap_or(0)
+}
+
+fn wait_for_waiters(fixture: &Fixture, count: usize) {
+    wait_until(|| (waiter_count(fixture) >= count).then_some(()));
+}
+
+fn error_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stderr)
+        .unwrap_or_else(|_| panic!("stderr is not JSON: {}", stderr(output)))
+}
+
+fn event_kinds(fixture: &Fixture, kind: &str) -> Vec<Value> {
+    let events = fixture.json("observer", &["log", "--limit", "100"]);
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"].as_str() == Some(kind))
+        .cloned()
+        .collect()
+}
+
+fn first_lease_with_class(fixture: &Fixture, class: &str) -> Option<Value> {
+    fixture.status()["leases"].as_array().and_then(|leases| {
+        leases
+            .iter()
+            .find(|lease| lease["class"].as_str() == Some(class))
+            .cloned()
+    })
+}
+
+#[test]
+fn resident_conflicting_claim_never_evicts() {
+    let fixture = Fixture::new();
+    let output = fixture.run(
+        "a",
+        &[
+            "claim",
+            "name:r",
+            "--class",
+            "resident",
+            "--ttl",
+            "1h",
+            "--reason",
+            "training run",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let before = fixture.status();
+    let group = before["leases"][0]["group_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expires = before["leases"][0]["expires_at"].as_f64().unwrap();
+
+    let blocked = fixture.run("b", &["claim", "name:r"]);
+    assert_eq!(blocked.status.code(), Some(3), "{}", stderr(&blocked));
+    assert!(
+        stderr(&blocked).contains("held by a"),
+        "{}",
+        stderr(&blocked)
+    );
+
+    let after = fixture.status();
+    let leases = after["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["group_id"].as_str().unwrap(), group);
+    assert_eq!(leases[0]["class"].as_str().unwrap(), "resident");
+    assert_eq!(leases[0]["expires_at"].as_f64().unwrap(), expires);
+    assert!(event_kinds(&fixture, "lease.released").is_empty());
+}
+
+#[test]
+fn resident_shared_reader_coexists_with_normal_shared_claim() {
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("shared");
+    fs::create_dir(&path).unwrap();
+    let spec = format!("path:{}:ro", path.display());
+    assert!(
+        fixture
+            .run("a", &["claim", &spec, "--class", "resident", "--ttl", "1h"])
+            .status
+            .success()
+    );
+    assert!(fixture.run("b", &["claim", &spec]).status.success());
+
+    let status = fixture.status();
+    let leases = status["leases"].as_array().unwrap().clone();
+    assert_eq!(leases.len(), 2);
+    let classes: Vec<&str> = leases
+        .iter()
+        .filter_map(|lease| lease["class"].as_str())
+        .collect();
+    assert!(classes.contains(&"resident"));
+    assert!(classes.contains(&"normal"));
+}
+
+#[test]
+fn resident_wait_times_out_without_displacement() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run(
+                "a",
+                &["claim", "name:wait", "--class", "resident", "--ttl", "1h"]
+            )
+            .status
+            .success()
+    );
+    let output = fixture.run("b", &["claim", "name:wait", "--wait", "1s"]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    let status = fixture.status();
+    let leases = status["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["class"].as_str().unwrap(), "resident");
+}
+
+#[test]
+fn opportunistic_waiter_is_superseded_by_normal_waiter() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run("holder", &["claim", "name:sup"])
+            .status
+            .success()
+    );
+
+    let mut op = fixture
+        .arb("op")
+        .arg("--json")
+        .args([
+            "claim",
+            "name:sup",
+            "--class",
+            "opportunistic",
+            "--wait",
+            "10s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_waiters(&fixture, 1);
+
+    let normal = fixture
+        .arb("norm")
+        .arg("--json")
+        .args(["claim", "name:sup", "--class", "normal", "--wait", "10s"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(|| op.try_wait().unwrap().is_some().then_some(()));
+    let op_output = op.wait_with_output().unwrap();
+    assert_eq!(op_output.status.code(), Some(3), "{}", stderr(&op_output));
+    let error = error_json(&op_output);
+    assert_eq!(error["error"]["kind"].as_str().unwrap(), "superseded");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("normal"),
+        "{}",
+        stderr(&op_output)
+    );
+    assert_eq!(event_kinds(&fixture, "waiter.superseded").len(), 1);
+
+    let group = group_of(&fixture, "holder");
+    assert!(fixture.run("holder", &["release", &group]).status.success());
+    let normal_output = normal.wait_with_output().unwrap();
+    assert!(normal_output.status.success(), "{}", stderr(&normal_output));
+    let lease = first_lease_with_class(&fixture, "normal").unwrap();
+    assert_eq!(lease["agent"].as_str().unwrap(), "norm");
+}
+
+#[test]
+fn resident_waiter_admitted_before_earlier_normal_waiter() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run("holder", &["claim", "name:order"])
+            .status
+            .success()
+    );
+
+    let mut normal = fixture
+        .arb("normal")
+        .arg("--json")
+        .args(["claim", "name:order", "--class", "normal", "--wait", "15s"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_waiters(&fixture, 1);
+
+    let mut resident = fixture
+        .arb("resident")
+        .arg("--json")
+        .args([
+            "claim",
+            "name:order",
+            "--class",
+            "resident",
+            "--ttl",
+            "1h",
+            "--wait",
+            "15s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_waiters(&fixture, 2);
+
+    let group = group_of(&fixture, "holder");
+    assert!(fixture.run("holder", &["release", &group]).status.success());
+
+    let resident_lease = wait_until(|| first_lease_with_class(&fixture, "resident"));
+    assert_eq!(resident_lease["agent"].as_str().unwrap(), "resident");
+    assert!(
+        normal.try_wait().unwrap().is_none(),
+        "normal waiter barged past the resident"
+    );
+
+    let resident_group = resident_lease["group_id"].as_str().unwrap().to_string();
+    assert!(
+        fixture
+            .run("resident", &["release", &resident_group])
+            .status
+            .success()
+    );
+    let normal_output = normal.wait_with_output().unwrap();
+    assert!(normal_output.status.success(), "{}", stderr(&normal_output));
+    let _ = resident.wait();
+    assert!(first_lease_with_class(&fixture, "normal").is_some());
+}
+
+#[test]
+fn zero_wait_claim_respects_higher_precedence_waiter() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run("holder", &["claim", "name:precedence"])
+            .status
+            .success()
+    );
+    let waiter = fixture
+        .arb("resident")
+        .args([
+            "claim",
+            "name:precedence",
+            "--class",
+            "resident",
+            "--ttl",
+            "1h",
+            "--wait",
+            "15s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_waiters(&fixture, 1);
+
+    let output = fixture
+        .arb("newcomer")
+        .arg("--json")
+        .args(["claim", "name:precedence"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let error = error_json(&output);
+    assert_eq!(
+        error["error"]["kind"].as_str().unwrap(),
+        "waiter_precedence"
+    );
+    assert_eq!(waiter_count(&fixture), 1);
+
+    let group = group_of(&fixture, "holder");
+    assert!(fixture.run("holder", &["release", &group]).status.success());
+    let waiter_output = waiter.wait_with_output().unwrap();
+    assert!(waiter_output.status.success(), "{}", stderr(&waiter_output));
+}
+
+#[test]
+fn opportunistic_holder_yields_renewal_to_resident_waiter() {
+    let fixture = Fixture::new();
+    let claimed = fixture.run(
+        "op",
+        &[
+            "claim",
+            "name:yield",
+            "--class",
+            "opportunistic",
+            "--ttl",
+            "30m",
+        ],
+    );
+    assert!(claimed.status.success(), "{}", stderr(&claimed));
+    let group = group_of(&fixture, "op");
+    let mut waiter = fixture
+        .arb("resident")
+        .args([
+            "claim",
+            "name:yield",
+            "--class",
+            "resident",
+            "--ttl",
+            "1h",
+            "--wait",
+            "15s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_waiters(&fixture, 1);
+
+    let output = fixture
+        .arb("op")
+        .arg("--json")
+        .args(["renew", &group, "--ttl", "30m"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let error = error_json(&output);
+    assert_eq!(error["error"]["kind"].as_str().unwrap(), "yielded");
+    assert_eq!(fixture.lease_count(), 1);
+    assert_eq!(event_kinds(&fixture, "lease.renew_refused").len(), 1);
+
+    let _ = waiter.kill();
+    let _ = waiter.wait();
+    assert!(fixture.run("op", &["release", &group]).status.success());
+}
+
+#[test]
+fn resident_lease_with_live_pid_survives_ttl_expiry() {
+    let fixture = Fixture::new();
+    let pid = std::process::id().to_string();
+    let output = fixture.run(
+        "a",
+        &[
+            "claim",
+            "name:live",
+            "--class",
+            "resident",
+            "--pid",
+            &pid,
+            "--ttl",
+            "1s",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    thread::sleep(Duration::from_millis(1600));
+
+    let status = fixture.status();
+    let leases = status["leases"].as_array().unwrap();
+    assert_eq!(
+        leases.len(),
+        1,
+        "resident lease was reaped while its holder was alive"
+    );
+    assert_eq!(leases[0]["class"].as_str().unwrap(), "resident");
+    let group = leases[0]["group_id"].as_str().unwrap().to_string();
+    assert!(fixture.run("a", &["release", &group]).status.success());
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn opportunistic_lease_expires_at_ttl() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run(
+                "a",
+                &[
+                    "claim",
+                    "name:exp",
+                    "--class",
+                    "opportunistic",
+                    "--ttl",
+                    "1s"
+                ]
+            )
+            .status
+            .success()
+    );
+    thread::sleep(Duration::from_millis(1600));
+    assert_eq!(fixture.lease_count(), 0);
+    assert!(event_kinds(&fixture, "lease.expired").iter().any(|event| {
+        event["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("opportunistic")
+    }));
+}
+
+#[test]
+fn release_all_force_skips_resident_unless_included() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run(
+                "a",
+                &["claim", "name:ra1", "--class", "resident", "--ttl", "1h"]
+            )
+            .status
+            .success()
+    );
+    assert!(fixture.run("b", &["claim", "name:ra2"]).status.success());
+
+    let output = fixture.run("operator", &["release", "--all", "--force"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let status = fixture.status();
+    let leases = status["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["class"].as_str().unwrap(), "resident");
+
+    let output = fixture.run(
+        "operator",
+        &["release", "--all", "--force", "--include-resident"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn release_force_on_resident_requires_include_resident() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run(
+                "a",
+                &["claim", "name:rf", "--class", "resident", "--ttl", "1h"]
+            )
+            .status
+            .success()
+    );
+    let group = group_of(&fixture, "a");
+
+    let refused = fixture.run("operator", &["release", &group, "--force"]);
+    assert_eq!(refused.status.code(), Some(5), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("resident"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(fixture.lease_count(), 1);
+
+    let released = fixture.run(
+        "operator",
+        &["release", &group, "--force", "--include-resident"],
+    );
+    assert!(released.status.success(), "{}", stderr(&released));
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn release_mine_skips_resident_unless_included() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run(
+                "a",
+                &["claim", "name:rm", "--class", "resident", "--ttl", "1h"]
+            )
+            .status
+            .success()
+    );
+    let output = fixture.run("a", &["release", "--mine"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fixture.lease_count(), 1);
+
+    let output = fixture.run("a", &["release", "--mine", "--include-resident"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn class_validation_and_resident_ttl_requirement() {
+    let fixture = Fixture::new();
+    let bogus = fixture.run("a", &["claim", "name:bogus", "--class", "bogus"]);
+    assert_eq!(bogus.status.code(), Some(2));
+    assert!(
+        stderr(&bogus).contains("resident, normal, or opportunistic"),
+        "{}",
+        stderr(&bogus)
+    );
+
+    let no_ttl = fixture.run("a", &["claim", "name:notttl", "--class", "resident"]);
+    assert_eq!(no_ttl.status.code(), Some(2));
+    assert!(
+        stderr(&no_ttl).contains("--pid or an explicit --ttl"),
+        "{}",
+        stderr(&no_ttl)
+    );
+
+    let bad_pid = fixture.run(
+        "a",
+        &[
+            "claim",
+            "name:badpid",
+            "--class",
+            "resident",
+            "--pid",
+            "999999",
+        ],
+    );
+    assert_eq!(bad_pid.status.code(), Some(2));
+    assert!(
+        stderr(&bad_pid).contains("not running"),
+        "{}",
+        stderr(&bad_pid)
+    );
+}
+
+#[test]
+fn json_schema_v2_carries_class() {
+    let fixture = Fixture::new();
+    let claimed = fixture.json(
+        "a",
+        &["claim", "name:j", "--class", "resident", "--ttl", "1h"],
+    );
+    assert_eq!(claimed["schema_version"].as_u64().unwrap(), 2);
+    assert_eq!(claimed["class"].as_str().unwrap(), "resident");
+    assert_eq!(claimed["leases"][0]["class"].as_str().unwrap(), "resident");
+
+    let status = fixture.status();
+    assert_eq!(status["schema_version"].as_u64().unwrap(), 2);
+    assert_eq!(status["leases"][0]["class"].as_str().unwrap(), "resident");
+
+    let doctor = fixture.json("observer", &["doctor"]);
+    assert_eq!(doctor["db_schema_version"].as_u64().unwrap(), 2);
+    assert_eq!(doctor["resident_leases"].as_u64().unwrap(), 1);
+
+    let check = fixture
+        .arb("observer")
+        .arg("--json")
+        .arg("check")
+        .arg("name:j")
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(3));
+    let check: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check["schema_version"].as_u64().unwrap(), 2);
+    assert_eq!(
+        check["conflicts"][0]["holder"]["class"].as_str().unwrap(),
+        "resident"
+    );
+
+    let released = fixture.json("a", &["release", "--mine", "--include-resident"]);
+    assert_eq!(released["schema_version"].as_u64().unwrap(), 2);
+    assert_eq!(
+        released["released"][0]["class"].as_str().unwrap(),
+        "resident"
+    );
+}
+
+#[test]
+fn default_class_is_normal_for_legacy_calls() {
+    let fixture = Fixture::new();
+    let output = fixture.run("a", &["claim", "name:legacy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let status = fixture.status();
+    assert_eq!(status["leases"][0]["class"].as_str().unwrap(), "normal");
+
+    let blocked = fixture.run("b", &["claim", "name:legacy"]);
+    assert_eq!(blocked.status.code(), Some(3), "{}", stderr(&blocked));
+    assert_eq!(fixture.lease_count(), 1);
+}
+
+#[test]
+fn run_resident_binds_child_pid_and_reaps_when_child_dies() {
+    let fixture = Fixture::new();
+    let mut runner = fixture
+        .arb("a")
+        .args([
+            "run", "--claim", "name:rr", "--class", "resident", "--", "sleep", "30",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let lease = wait_until(|| {
+        fixture.status()["leases"]
+            .as_array()
+            .and_then(|leases| {
+                leases.iter().find(|lease| {
+                    lease["class"].as_str() == Some("resident") && lease["pid"].as_u64().is_some()
+                })
+            })
+            .cloned()
+    });
+    let child_pid = lease["pid"].as_u64().unwrap() as i32;
+    unsafe {
+        libc::kill(child_pid, libc::SIGKILL);
+    }
+    let _ = runner.wait();
+    wait_until(|| (fixture.lease_count() == 0).then_some(()));
+    let reaped = event_kinds(&fixture, "lease.reaped_dead")
+        .iter()
+        .any(|event| event["detail"].as_str().unwrap_or("").contains("resident"));
+    let released = event_kinds(&fixture, "lease.released")
+        .iter()
+        .any(|event| event["detail"].as_str().unwrap_or("").contains("resident"));
+    assert!(reaped || released, "resident lease left no audit trail");
+}
+
+#[test]
+fn git_claims_are_class_normal() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    let output = fixture.run(
+        "a",
+        &[
+            "git",
+            "-C",
+            repo.to_str().unwrap(),
+            "commit",
+            "--allow-empty",
+            "-m",
+            "ok",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let acquired = event_kinds(&fixture, "claim.acquired");
+    assert!(!acquired.is_empty());
+    assert!(
+        acquired.iter().all(|event| event["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("\"class\":\"normal\"")),
+        "git claim was not class normal: {acquired:?}"
+    );
+}

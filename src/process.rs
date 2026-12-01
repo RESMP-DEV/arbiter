@@ -2,6 +2,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// `ps` binary. `ARBITER_PS` overrides it for sandboxed environments that
+/// cannot exec the setuid `/bin/ps`; the default is unchanged.
+fn ps_binary() -> PathBuf {
+    std::env::var_os("ARBITER_PS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/bin/ps"))
+}
+
 /// A row from `ps -axo pid=,ppid=,command=`.
 #[derive(Clone, Debug)]
 pub struct ProcInfo {
@@ -10,7 +18,7 @@ pub struct ProcInfo {
 }
 
 pub fn ps_table() -> BTreeMap<u32, ProcInfo> {
-    let output = Command::new("/bin/ps")
+    let output = Command::new(ps_binary())
         .args(["-axo", "pid=,ppid=,command="])
         .output();
     let Ok(output) = output else {
@@ -49,7 +57,7 @@ fn take_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
 }
 
 pub fn proc_start(pid: u32) -> Option<String> {
-    let output = Command::new("/bin/ps")
+    let output = Command::new(ps_binary())
         .args(["-p", &pid.to_string(), "-o", "lstart="])
         .output()
         .ok()?;
