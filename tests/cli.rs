@@ -1385,3 +1385,156 @@ fn git_claims_are_class_normal() {
         "git claim was not class normal: {acquired:?}"
     );
 }
+
+/// Fake launchd plus an HTTP server whose `/metrics` answers `metrics_body`
+/// and `/health` answers 200 ok. Returns the fixture, the fake launchctl path,
+/// the kickstart-invocation record path, a stop flag, and the server thread.
+fn restart_fixture(
+    metrics_body: &'static str,
+) -> (
+    Fixture,
+    PathBuf,
+    PathBuf,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let server = thread::spawn(move || {
+        while !stop_thread.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 1024];
+                    let _ = stream.read(&mut buffer);
+                    let request = String::from_utf8_lossy(&buffer);
+                    let (status, body) = if request.starts_with("GET /metrics") {
+                        ("200 OK", metrics_body)
+                    } else if request.starts_with("GET /health") {
+                        ("200 OK", "ok")
+                    } else {
+                        ("404 Not Found", "no")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let script = fixture.dir.path().join("launchctl");
+    let invocation_file = fixture.dir.path().join("launchctl-invocation");
+    let pid_file = fixture.dir.path().join("launchd.pid");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+state="{state}"
+invocations="{invocations}"
+if [ "$1" = "list" ]; then
+  if [ -f "$state" ]; then echo "\"PID\" = $(cat "$state");"; else echo "\"PID\" = 0;"; fi
+  exit 0
+fi
+if [ "$1" = "kickstart" ]; then
+  echo 4242 > "$state"
+  printf '%s\n' "$@" > "$invocations"
+  exit 0
+fi
+exit 1
+"#,
+            state = pid_file.display(),
+            invocations = invocation_file.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        fixture.config(),
+        format!(
+            r#"[services."demo"]
+port = {port}
+idle_url = "http://127.0.0.1:{port}/metrics"
+idle_key = "ccr_active_requests"
+health_url = "http://127.0.0.1:{port}/health"
+idle_timeout = "1s"
+health_timeout = "2s"
+"#
+        ),
+    )
+    .unwrap();
+    (fixture, script, invocation_file, stop, server)
+}
+
+#[test]
+fn service_restart_force_skips_a_busy_idle_gate() {
+    use std::sync::atomic::Ordering;
+
+    let (fixture, script, invocation_file, stop, server) =
+        restart_fixture("ccr_active_requests 5\n");
+    let output = fixture
+        .arb("a")
+        .env("ARBITER_LAUNCHCTL_BIN", &script)
+        .args(["--json", "service", "restart", "demo", "--force"])
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["after_pid"], 4242);
+    assert_eq!(report["forced"], true);
+    assert!(
+        report["idle_waited_secs"].as_f64().unwrap() < 1.0,
+        "force must not wait out the idle timeout"
+    );
+    assert!(
+        invocation_file.exists(),
+        "force must still kickstart the service"
+    );
+    assert_eq!(fixture.lease_count(), 0, "lease must be released");
+}
+
+#[test]
+fn service_restart_without_force_times_out_on_a_busy_idle_gate() {
+    use std::sync::atomic::Ordering;
+
+    let (fixture, script, invocation_file, stop, server) =
+        restart_fixture("ccr_active_requests 5\n");
+    let started = Instant::now();
+    let output = fixture
+        .arb("a")
+        .env("ARBITER_LAUNCHCTL_BIN", &script)
+        .args(["--json", "service", "restart", "demo"])
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert!(
+        !output.status.success(),
+        "a busy idle gate must time out without --force"
+    );
+    assert!(
+        !invocation_file.exists(),
+        "no kickstart may run when the idle gate blocks"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the gate must actually wait out the idle timeout"
+    );
+}

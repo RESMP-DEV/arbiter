@@ -174,6 +174,11 @@ pub enum ServiceCommand {
         health_timeout: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        #[arg(
+            long,
+            help = "Skip the idle gate and restart now, cutting any in-flight requests; still verifies a new PID and health"
+        )]
+        force: bool,
     },
 }
 
@@ -515,14 +520,22 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                     wait,
                     health_timeout,
                     dry_run,
+                    force,
                 } => {
                     let wait = parse_ttl(wait.as_deref(), Duration::ZERO)?;
                     let health_timeout = health_timeout
                         .as_deref()
                         .map(util::parse_duration)
                         .transpose()?;
-                    let report =
-                        service::restart(&store, &agent, &label, wait, health_timeout, dry_run)?;
+                    let report = service::restart(
+                        &store,
+                        &agent,
+                        &label,
+                        wait,
+                        health_timeout,
+                        dry_run,
+                        force,
+                    )?;
                     if json {
                         print_json(&report)?;
                     } else if report.dry_run {
@@ -532,7 +545,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                         );
                     } else {
                         println!(
-                            "restarted {}: pid {} -> {}, idle wait {:.1}s, health {}",
+                            "restarted {}: pid {} -> {}, idle wait {:.1}s, health {}{}",
                             report.label,
                             report
                                 .before_pid
@@ -543,7 +556,8 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                                 .map(|pid| pid.to_string())
                                 .unwrap_or_else(|| "none".into()),
                             report.idle_waited_secs,
-                            report.health_ok
+                            report.health_ok,
+                            if report.forced { ", forced" } else { "" }
                         );
                     }
                     Ok(0)

@@ -117,6 +117,11 @@ arbiter service restart com.kearm.ccr-rust --wait 5m
 
 The protocol claims the service and port, waits for `ccr_active_requests` to reach `0`, runs `launchctl kickstart -k gui/<uid>/<label>`, waits for a PID different from the pre-restart PID, verifies `/health`, releases, and logs the result.
 
+`--force` skips only the idle wait and cuts any in-flight requests; the claim,
+new-PID, and health checks still run, so a forced restart is still verified.
+It is the deliberate escape hatch for a deploy window where the idle gate never
+opens, not a substitute for the graceful path.
+
 Do not use this to restart a desktop app that hosts conversations. The rule in `~/.zcode` memories still applies: relaunching ZCode Preview requires the user's confirmation.
 
 ## Repository policy

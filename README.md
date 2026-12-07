@@ -92,7 +92,7 @@ arbiter scan [--root PATH]... [--check] [--strict] [--all-ports] [--json]
 arbiter doctor [--json]
 arbiter git -- <git args>
 arbiter service list
-arbiter service restart <label> [--wait 5m] [--dry-run]
+arbiter service restart <label> [--wait 5m] [--dry-run] [--force]
 arbiter log [--since 1h] [--limit 50]
 arbiter init [--dir PATH]
 arbiter shim install --dir ~/.local/bin | status | uninstall --path ...
@@ -142,6 +142,11 @@ Restarting a shared service is the highest-risk routine operation in this enviro
 3. Run `launchctl kickstart -k gui/<uid>/<label>`.
 4. Wait for a **new PID** and a healthy endpoint, so a draining old instance is not mistaken for success.
 5. Release the claim and write an audit event.
+
+`--force` skips only step 2 (the idle poll) and restarts immediately, cutting
+any in-flight requests. It still performs the new-PID and health checks, so a
+forced restart still proves the service came back on a new process. Reserve it
+for a deploy window where the idle gate never opens.
 
 ```bash
 arbiter service restart com.kearm.ccr-rust --wait 5m

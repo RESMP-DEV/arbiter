@@ -30,6 +30,8 @@ pub struct RestartReport {
     pub idle_waited_secs: f64,
     pub health_ok: bool,
     pub dry_run: bool,
+    /// True when `--force` skipped the idle gate and cut in-flight requests.
+    pub forced: bool,
 }
 
 pub fn list(store: &Store) -> Result<Vec<ServiceStatus>> {
@@ -63,6 +65,7 @@ pub fn restart(
     wait: Duration,
     health_timeout: Option<Duration>,
     dry_run: bool,
+    force: bool,
 ) -> Result<RestartReport> {
     let config = store.config().service(label).cloned().ok_or_else(|| {
         Error::Usage(format!(
@@ -85,6 +88,7 @@ pub fn restart(
             idle_waited_secs: 0.0,
             health_ok: true,
             dry_run: true,
+            forced: force,
         });
     }
 
@@ -102,7 +106,7 @@ pub fn restart(
     })?;
     let group_id = result.group_id.clone();
 
-    let outcome = restart_locked(&config, &launchd_label, before_pid, health_timeout);
+    let outcome = restart_locked(&config, &launchd_label, before_pid, health_timeout, force);
     let release = store.release(&group_id, &agent.id, false, false);
     match outcome {
         Ok((after_pid, idle_waited, health_ok)) => {
@@ -129,6 +133,7 @@ pub fn restart(
                 idle_waited_secs: idle_waited,
                 health_ok,
                 dry_run: false,
+                forced: force,
             })
         }
         Err(err) => {
@@ -182,9 +187,18 @@ fn restart_locked(
     launchd_label: &str,
     before_pid: Option<u32>,
     health_timeout: Option<Duration>,
+    force: bool,
 ) -> Result<(Option<u32>, f64, bool)> {
     let idle_started = Instant::now();
-    if let (Some(url), Some(key)) = (&config.idle_url, &config.idle_key) {
+    if idle_gate_applies(config, force) {
+        let url = config
+            .idle_url
+            .as_ref()
+            .expect("idle_url checked by idle_gate_applies");
+        let key = config
+            .idle_key
+            .as_ref()
+            .expect("idle_key checked by idle_gate_applies");
         poll_until(config.idle_timeout, "service to become idle", || {
             let (status, body) = http_get(url, Duration::from_secs(3))?;
             if !(200..300).contains(&status) {
@@ -222,6 +236,14 @@ fn restart_locked(
 
     let after_pid = process::launchctl_pid(launchd_label);
     Ok((after_pid, idle_waited, true))
+}
+
+/// Whether the idle gate runs before a kickstart. An explicit `--force` is
+/// the only thing that skips it, and it skips only this gate: claim
+/// serialization, the new-PID check, and health verification still run, so a
+/// forced restart still proves the service came back on a new process.
+fn idle_gate_applies(config: &ServiceConfig, force: bool) -> bool {
+    !force && config.idle_url.is_some() && config.idle_key.is_some()
 }
 
 fn poll_until<F>(timeout: Duration, what: &str, mut probe: F) -> Result<()>
@@ -397,6 +419,28 @@ mod tests {
         let body = r#"{"active": 0}"#;
         assert!(idle_matches(body, "active", &serde_json::json!(0)).unwrap());
         assert!(!idle_matches(body, "active", &serde_json::json!(1)).unwrap());
+    }
+
+    #[test]
+    fn idle_gate_is_skipped_only_by_force() {
+        let mut config = crate::config::ServiceConfig {
+            idle_url: Some("http://127.0.0.1:1/metrics".into()),
+            idle_key: Some("ccr_active_requests".into()),
+            ..Default::default()
+        };
+        assert!(
+            idle_gate_applies(&config, false),
+            "gate applies without force"
+        );
+        assert!(
+            !idle_gate_applies(&config, true),
+            "force is the only thing that skips the gate"
+        );
+        config.idle_key = None;
+        assert!(
+            !idle_gate_applies(&config, false),
+            "no idle_key means there is no gate to run"
+        );
     }
 
     #[test]

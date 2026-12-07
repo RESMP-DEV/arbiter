@@ -207,6 +207,25 @@ claim can still be restarted by the service protocol, which is outside the
 claim path. `just check` cannot exit 0 in this sandbox for the two
 process-table tests above.
 
+### 2026-12-07: first-class --force for service restart
+
+`arbiter service restart` had no way past the idle gate: a listener that never
+reached `ccr_active_requests == 0` (for example a long-lived agent session
+holding a request) could not be restarted at all, which blocked deploying a
+router fix until the session went idle. Added `--force`, which skips only the
+idle poll and kickstarts immediately. It deliberately keeps everything that
+makes a restart verifiable: the `service:`/port claim still serializes
+concurrent restarts, the new-PID check still runs, and `/health` is still
+verified before the claim is released, so a forced restart still proves the
+service came back on a new process. The `RestartReport` gains a `forced` field
+and the human output appends `, forced`. Coverage: a unit test on the
+`idle_gate_applies` predicate, an integration test that forces past a busy
+idle gate (`after_pid` replaced, `forced: true`, lease released), and a
+negative control proving the same busy gate times out and never kickstarts
+without `--force`. The rule from `docs/integrations.md` still holds: `--force`
+is the deliberate escape hatch for a deploy window where the idle gate never
+opens, not a substitute for the graceful path.
+
 ## Next gates
 
 - Install the release binary and host config; run `arbiter scan` against the real worktrees and services for one week.
