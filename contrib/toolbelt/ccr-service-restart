@@ -15,10 +15,11 @@ usage: ccr-service-restart <service|label> [arbiter service restart flags]
 
 Services:
   main          com.kearm.ccr-rust            :3456
-  worker        com.kearm.ccr-glm-workers     :3457
-  glm-workers   alias for worker
+  worker        com.kearm.ccr-workers         :3457
+  glm-workers   alias for worker (compat)
   auth          com.kearm.ccr-rust-auth       :3461
-  ocr           com.kearm.ccr-ocr             :3458
+  reviewers     com.kearm.ccr-reviewers       :3458
+  ocr           alias for reviewers (compat)
   portal        com.resmp.peeklytic.portal    :8000
   openrabbit    com.resmp.openrabbit          :8791
 
@@ -42,9 +43,9 @@ fi
 if [ "${1:-}" = "--list" ]; then
   cat <<'EOF'
 main          com.kearm.ccr-rust         3456
-worker        com.kearm.ccr-glm-workers  3457
+worker        com.kearm.ccr-workers      3457
 auth          com.kearm.ccr-rust-auth    3461
-ocr           com.kearm.ccr-ocr          3458
+reviewers     com.kearm.ccr-reviewers   3458
 portal        com.resmp.peeklytic.portal 8000
 openrabbit    com.resmp.openrabbit       8791
 EOF
@@ -61,9 +62,9 @@ shift
 
 case "$service" in
   main) label="com.kearm.ccr-rust" ;;
-  worker|glm-workers) label="com.kearm.ccr-glm-workers" ;;
+  worker|glm-workers|com.kearm.ccr-glm-workers) label="com.kearm.ccr-workers" ;;
   auth) label="com.kearm.ccr-rust-auth" ;;
-  ocr) label="com.kearm.ccr-ocr" ;;
+  reviewers|ocr|com.kearm.ccr-ocr) label="com.kearm.ccr-reviewers" ;;
   portal) label="com.resmp.peeklytic.portal" ;;
   openrabbit|com.resmp.openrabbit) label="com.resmp.openrabbit" ;;
   *.*) label="$service" ;;
