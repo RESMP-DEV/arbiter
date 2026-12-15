@@ -131,7 +131,7 @@ ccr-service-restart main --wait 5m
 install-arbiter
 ```
 
-`ccr-worker-lease` runs the worker under `arbiter run --auto` and fails closed if Arbiter is missing. `ccr-service-restart` maps `main`, `worker`, `auth`, `ocr`, `portal`, and `ocr-webhook` to their launchd labels and uses the service protocol below. The ccr-rust router, admission slots, and state store are unchanged: routing owns model admission, Arbiter owns machine resources. Vendored copies of both scripts ship in [contrib/toolbelt/](contrib/toolbelt/) with provenance pinned; the toolbelt repository remains canonical.
+`ccr-worker-lease` runs the worker under `arbiter run --auto` and fails closed if Arbiter is missing. `ccr-service-restart` maps `main`, `worker`, `auth`, `ocr`, `portal`, `openrabbit`, and `openrabbit-shadow` to their launchd labels and uses the service protocol below. The ccr-rust router, admission slots, and state store are unchanged: routing owns model admission, Arbiter owns machine resources. Vendored copies of both scripts ship in [contrib/toolbelt/](contrib/toolbelt/) with provenance pinned; the toolbelt repository remains canonical.
 
 ## Service restarts
 

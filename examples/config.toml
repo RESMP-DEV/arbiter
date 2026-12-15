@@ -24,7 +24,7 @@ roots = [
   "~/src/project-a",
   "~/src/project-b",
 ]
-known_ports = [8000, 8787]
+known_ports = [8000]
 stale_lock_after = "10m"
 include_dirty = true
 
