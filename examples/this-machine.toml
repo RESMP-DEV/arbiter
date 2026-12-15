@@ -37,7 +37,7 @@ health_url = "http://127.0.0.1:3456/health"
 idle_timeout = "2m"
 health_timeout = "1m"
 
-[services."com.kearm.ccr-glm-workers"]
+[services."com.kearm.ccr-workers"]
 port = 3457
 idle_url = "http://127.0.0.1:3457/metrics"
 idle_key = "ccr_active_requests"
@@ -45,7 +45,7 @@ health_url = "http://127.0.0.1:3457/health"
 idle_timeout = "2m"
 health_timeout = "1m"
 
-[services."com.kearm.ccr-ocr"]
+[services."com.kearm.ccr-reviewers"]
 port = 3458
 idle_url = "http://127.0.0.1:3458/metrics"
 idle_key = "ccr_active_requests"
