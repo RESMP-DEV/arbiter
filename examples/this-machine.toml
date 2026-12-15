@@ -22,13 +22,10 @@ codex-skills = "/Users/kearm/.codex/skills/.system"
 [scan]
 roots = [
   "/Users/kearm/lapis",
-  "/Users/kearm/AlphaHENG",
-  "/Users/kearm/ZCode",
   "/Users/kearm/peeklytic",
   "/Users/kearm/ccr-rust",
-  "/Users/kearm/omni-use",
 ]
-known_ports = [3456, 3457, 3458, 3461, 3462, 8000, 8787, 8788, 19530, 6379]
+known_ports = [3456, 3457, 3458, 3461, 3462, 8000, 8788, 8791, 19530, 6379]
 stale_lock_after = "10m"
 include_dirty = true
 
@@ -68,8 +65,9 @@ health_timeout = "1m"
 port = 8000
 health_timeout = "1m"
 
-[services."com.alphaheng.ocr-webhook"]
-port = 8787
+[services."com.resmp.openrabbit"]
+port = 8791
+health_url = "http://127.0.0.1:8791/healthz"
 health_timeout = "1m"
 
 [git]

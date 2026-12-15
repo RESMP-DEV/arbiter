@@ -20,7 +20,7 @@ Services:
   auth          com.kearm.ccr-rust-auth       :3461
   ocr           com.kearm.ccr-ocr             :3458
   portal        com.resmp.peeklytic.portal    :8000
-  ocr-webhook   com.alphaheng.ocr-webhook     :8787
+  openrabbit    com.resmp.openrabbit          :8791
 
 A dotted launchd label is passed through unchanged. Additional flags go to
 `arbiter service restart`, for example --wait 5m, --dry-run, --json, or
@@ -46,7 +46,7 @@ worker        com.kearm.ccr-glm-workers  3457
 auth          com.kearm.ccr-rust-auth    3461
 ocr           com.kearm.ccr-ocr          3458
 portal        com.resmp.peeklytic.portal 8000
-ocr-webhook   com.alphaheng.ocr-webhook  8787
+openrabbit    com.resmp.openrabbit       8791
 EOF
   exit 0
 fi
@@ -65,7 +65,7 @@ case "$service" in
   auth) label="com.kearm.ccr-rust-auth" ;;
   ocr) label="com.kearm.ccr-ocr" ;;
   portal) label="com.resmp.peeklytic.portal" ;;
-  ocr-webhook) label="com.alphaheng.ocr-webhook" ;;
+  openrabbit|com.resmp.openrabbit) label="com.resmp.openrabbit" ;;
   *.*) label="$service" ;;
   *)
     printf 'ccr-service-restart: unknown service %s\n' "$service" >&2

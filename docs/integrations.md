@@ -138,7 +138,7 @@ name = "example"
 claims = ["worktree:{worktree}"]
 
 [resources]
-ports = [8000, 8787]
+ports = [8000]
 services = ["com.example.portal"]
 protected_paths = ["deploy/"]
 ```
