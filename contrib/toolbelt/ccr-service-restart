@@ -21,8 +21,6 @@ Services:
   ocr           com.kearm.ccr-ocr             :3458
   portal        com.resmp.peeklytic.portal    :8000
   openrabbit    com.resmp.openrabbit          :8791
-  openrabbit-shadow
-                com.resmp.openrabbit-shadow   (scheduled job, no port)
 
 A dotted launchd label is passed through unchanged. Additional flags go to
 `arbiter service restart`, for example --wait 5m, --dry-run, --json, or
@@ -49,8 +47,6 @@ auth          com.kearm.ccr-rust-auth    3461
 ocr           com.kearm.ccr-ocr          3458
 portal        com.resmp.peeklytic.portal 8000
 openrabbit    com.resmp.openrabbit       8791
-openrabbit-shadow
-              com.resmp.openrabbit-shadow  (no listening port)
 EOF
   exit 0
 fi
@@ -70,7 +66,6 @@ case "$service" in
   ocr) label="com.kearm.ccr-ocr" ;;
   portal) label="com.resmp.peeklytic.portal" ;;
   openrabbit|com.resmp.openrabbit) label="com.resmp.openrabbit" ;;
-  openrabbit-shadow|com.resmp.openrabbit-shadow) label="com.resmp.openrabbit-shadow" ;;
   *.*) label="$service" ;;
   *)
     printf 'ccr-service-restart: unknown service %s\n' "$service" >&2
