@@ -6,3 +6,5 @@
 .DS_Store
 __pycache__/
 *.pyc
+# required by the rust-cargo canary
+target/
