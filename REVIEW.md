@@ -9,14 +9,14 @@
 
 ## Blocking
 
-- A diff that adds a background daemon, network listener, MCP server, or second lease-state store.
+- A diff that adds a background daemon, network listener, MCP server, or second lease-state store without a measured requirement and an explicit decision record.
 - A diff that makes detection delete a lock, kill a process, remove a worktree, or `git clean` automatically.
 - A diff that lets a `worktree:` claim cover a sibling worktree or a repository-wide claim apply without an explicit `path:` resource.
 - A diff that lets `arbiter git` commit when the current branch differs from the branch recorded in the worktree lease.
 
 ## Accepted
 
-- Claims are enforced only at `arbiter run` and `arbiter git`; other claims are advisory plus detection.
+- Claims are enforced only at `arbiter run`, `arbiter git`, and `arbiter service restart`; operations that bypass Arbiter remain advisory plus detection.
 - A zero-finding scan proves no detectable collision in the scanned roots, not that no collision exists.
 - The macOS launchd restart path is tested with a fake launcher, not live services.
 
