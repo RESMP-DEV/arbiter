@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,59 @@ impl Fixture {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+const BARRIER_SCRIPT: &str = r#"touch "$1"; i=0; while [ ! -e "$2" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done"#;
+
+fn spawn_barrier_run(
+    fixture: &Fixture,
+    agent: &str,
+    cwd: &Path,
+    run_args: &[&str],
+    started: &Path,
+    release: &Path,
+) -> Child {
+    fixture
+        .arb(agent)
+        .current_dir(cwd)
+        .arg("run")
+        .args(run_args)
+        .arg("--")
+        .args(["sh", "-c", BARRIER_SCRIPT, "sh"])
+        .arg(started)
+        .arg(release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn wait_for_file(path: &Path) {
+    wait_until(|| path.exists().then_some(()));
+}
+
+fn active_agents(fixture: &Fixture) -> Vec<String> {
+    fixture.status()["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lease| lease["agent"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn wait_for_active_agents(fixture: &Fixture, agents: &[&str]) {
+    wait_until(|| {
+        let active = active_agents(fixture);
+        agents
+            .iter()
+            .all(|agent| active.iter().any(|found| found == agent))
+            .then_some(())
+    });
+}
+
+fn finish(mut child: Child) -> Output {
+    wait_until(|| child.try_wait().unwrap().is_some().then_some(()));
+    child.wait_with_output().unwrap()
 }
 
 fn group_of(fixture: &Fixture, agent: &str) -> String {
@@ -158,6 +211,383 @@ fn run_injects_lease_environment() {
         ],
     );
     assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn scoped_paths_allow_concurrent_disjoint_writes() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let started_a = fixture.dir.path().join("started-a");
+    let started_b = fixture.dir.path().join("started-b");
+    let release_a = fixture.dir.path().join("release-a");
+    let release_b = fixture.dir.path().join("release-b");
+
+    let first = spawn_barrier_run(
+        &fixture,
+        "writer-a",
+        &repo,
+        &["--auto", "--scoped-path", "a.txt"],
+        &started_a,
+        &release_a,
+    );
+    wait_for_file(&started_a);
+
+    let second = spawn_barrier_run(
+        &fixture,
+        "writer-b",
+        &repo,
+        &["--auto", "--scoped-path", "b.txt"],
+        &started_b,
+        &release_b,
+    );
+    wait_for_file(&started_b);
+    wait_for_active_agents(&fixture, &["writer-a", "writer-b"]);
+
+    fs::write(&release_a, "go").unwrap();
+    fs::write(&release_b, "go").unwrap();
+    let first_output = finish(first);
+    let second_output = finish(second);
+
+    assert!(
+        first_output.status.success(),
+        "first failed: {}",
+        stderr(&first_output)
+    );
+    assert!(
+        second_output.status.success(),
+        "second failed: {}",
+        stderr(&second_output)
+    );
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn read_only_auto_run_overlaps_scoped_path_run() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let started_scoped = fixture.dir.path().join("started-scoped");
+    let release_scoped = fixture.dir.path().join("release-scoped");
+    let scoped = spawn_barrier_run(
+        &fixture,
+        "scoped",
+        &repo,
+        &["--auto", "--scoped-path", "a.txt"],
+        &started_scoped,
+        &release_scoped,
+    );
+    wait_for_file(&started_scoped);
+
+    let started_reader = fixture.dir.path().join("started-reader");
+    let release_reader = fixture.dir.path().join("release-reader");
+    let reader = spawn_barrier_run(
+        &fixture,
+        "reader",
+        &repo,
+        &["--auto", "--read-only"],
+        &started_reader,
+        &release_reader,
+    );
+    wait_for_file(&started_reader);
+    wait_for_active_agents(&fixture, &["scoped", "reader"]);
+
+    fs::write(&release_scoped, "go").unwrap();
+    fs::write(&release_reader, "go").unwrap();
+    let scoped_output = finish(scoped);
+    let reader_output = finish(reader);
+
+    assert!(
+        scoped_output.status.success(),
+        "scoped failed: {}",
+        stderr(&scoped_output)
+    );
+    assert!(
+        reader_output.status.success(),
+        "reader failed: {}",
+        stderr(&reader_output)
+    );
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn same_scoped_path_conflicts_and_skips_child() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let started = fixture.dir.path().join("started");
+    let release = fixture.dir.path().join("release");
+    let first = spawn_barrier_run(
+        &fixture,
+        "first",
+        &repo,
+        &["--auto", "--scoped-path", "a.txt"],
+        &started,
+        &release,
+    );
+    wait_for_file(&started);
+
+    let marker = fixture.dir.path().join("second-ran");
+    let output = fixture
+        .arb("second")
+        .current_dir(&repo)
+        .args(["run", "--auto", "--scoped-path", "a.txt", "--", "touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+
+    fs::write(&release, "go").unwrap();
+    let first_output = finish(first);
+
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(!marker.exists(), "conflicting child executed");
+    assert!(
+        first_output.status.success(),
+        "first failed: {}",
+        stderr(&first_output)
+    );
+}
+
+#[test]
+fn overlapping_scoped_paths_conflict_and_skip_child() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    fs::create_dir(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+    let started = fixture.dir.path().join("started");
+    let release = fixture.dir.path().join("release");
+    let first = spawn_barrier_run(
+        &fixture,
+        "first",
+        &repo,
+        &["--auto", "--scoped-path", "src"],
+        &started,
+        &release,
+    );
+    wait_for_file(&started);
+
+    let marker = fixture.dir.path().join("second-ran");
+    let output = fixture
+        .arb("second")
+        .current_dir(&repo)
+        .args([
+            "run",
+            "--auto",
+            "--scoped-path",
+            "src/lib.rs",
+            "--",
+            "touch",
+        ])
+        .arg(&marker)
+        .output()
+        .unwrap();
+
+    fs::write(&release, "go").unwrap();
+    let first_output = finish(first);
+
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(!marker.exists(), "overlapping child executed");
+    assert!(
+        first_output.status.success(),
+        "first failed: {}",
+        stderr(&first_output)
+    );
+}
+
+#[test]
+fn unscoped_auto_run_conflicts_with_scoped_path_run() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let started = fixture.dir.path().join("started");
+    let release = fixture.dir.path().join("release");
+    let first = spawn_barrier_run(
+        &fixture,
+        "first",
+        &repo,
+        &["--auto", "--scoped-path", "a.txt"],
+        &started,
+        &release,
+    );
+    wait_for_file(&started);
+
+    let marker = fixture.dir.path().join("second-ran");
+    let output = fixture
+        .arb("second")
+        .current_dir(&repo)
+        .args(["run", "--auto", "--", "touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+
+    fs::write(&release, "go").unwrap();
+    let first_output = finish(first);
+
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(!marker.exists(), "unscoped child executed");
+    assert!(
+        first_output.status.success(),
+        "first failed: {}",
+        stderr(&first_output)
+    );
+}
+
+#[test]
+fn scoped_path_dot_upgrades_to_worktree_exclusive() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let started = fixture.dir.path().join("started");
+    let release = fixture.dir.path().join("release");
+    let first = spawn_barrier_run(
+        &fixture,
+        "first",
+        &repo,
+        &["--auto", "--scoped-path", "."],
+        &started,
+        &release,
+    );
+    wait_for_file(&started);
+
+    let scoped_marker = fixture.dir.path().join("scoped-ran");
+    let scoped_output = fixture
+        .arb("scoped")
+        .current_dir(&repo)
+        .args(["run", "--auto", "--scoped-path", "a.txt", "--", "touch"])
+        .arg(&scoped_marker)
+        .output()
+        .unwrap();
+
+    let auto_marker = fixture.dir.path().join("auto-ran");
+    let auto_output = fixture
+        .arb("auto")
+        .current_dir(&repo)
+        .args(["run", "--auto", "--", "touch"])
+        .arg(&auto_marker)
+        .output()
+        .unwrap();
+
+    fs::write(&release, "go").unwrap();
+    let first_output = finish(first);
+
+    assert_eq!(
+        scoped_output.status.code(),
+        Some(3),
+        "{}",
+        stderr(&scoped_output)
+    );
+    assert!(
+        !scoped_marker.exists(),
+        "scoped child executed against whole-worktree holder"
+    );
+    assert_eq!(
+        auto_output.status.code(),
+        Some(3),
+        "{}",
+        stderr(&auto_output)
+    );
+    assert!(
+        !auto_marker.exists(),
+        "unscoped child executed against whole-worktree holder"
+    );
+    assert!(
+        first_output.status.success(),
+        "first failed: {}",
+        stderr(&first_output)
+    );
+}
+
+#[test]
+fn scoped_path_with_read_only_is_usage_error() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let output = fixture
+        .arb("invalid")
+        .current_dir(&repo)
+        .args([
+            "run",
+            "--auto",
+            "--scoped-path",
+            "a.txt",
+            "--read-only",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--scoped-path cannot be combined with --read-only"),
+        "unexpected error: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn scoped_path_without_auto_claims_path_exclusively() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+
+    let started = fixture.dir.path().join("started");
+    let release = fixture.dir.path().join("release");
+    let first = spawn_barrier_run(
+        &fixture,
+        "first",
+        &repo,
+        &["--scoped-path", "a.txt"],
+        &started,
+        &release,
+    );
+    wait_for_file(&started);
+
+    let status = fixture.status();
+    let leases = status["leases"].as_array().unwrap();
+    assert_eq!(
+        leases.len(),
+        1,
+        "scoped path without --auto claimed extra leases"
+    );
+    assert_eq!(leases[0]["kind"].as_str().unwrap(), "path");
+    assert_eq!(leases[0]["mode"].as_str().unwrap(), "exclusive");
+
+    let marker = fixture.dir.path().join("second-ran");
+    let output = fixture
+        .arb("second")
+        .current_dir(&repo)
+        .args(["run", "--scoped-path", "a.txt", "--", "touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+
+    fs::write(&release, "go").unwrap();
+    let first_output = finish(first);
+
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(!marker.exists(), "overlapping child executed");
+    assert!(
+        first_output.status.success(),
+        "first failed: {}",
+        stderr(&first_output)
+    );
 }
 
 #[test]

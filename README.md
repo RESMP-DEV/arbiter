@@ -87,7 +87,7 @@ arbiter release <group|lease>... | --mine | --all --force [--include-resident]
 arbiter renew <group>... [--ttl]
 arbiter status [--here] [--json]
 arbiter check <resource>...              # exit 3 if held
-arbiter run [--auto] [--read-only] [--class resident|normal|opportunistic] [--claim RES]... -- CMD...
+arbiter run [--auto] [--read-only] [--scoped-path PATH]... [--class resident|normal|opportunistic] [--claim RES]... -- CMD...
 arbiter scan [--root PATH]... [--check] [--strict] [--all-ports] [--json]
 arbiter doctor [--json]
 arbiter git -- <git args>
@@ -99,6 +99,8 @@ arbiter shim install --dir ~/.local/bin | status | uninstall --path ...
 ```
 
 Exit codes: `0` success, `2` usage, `3` conflict or guard denial, `4` wait timeout, `5` operation failed or not owner, `6` environment/config.
+
+`--scoped-path PATH` claims each named path exclusively; with `--auto`, it also claims the worktree shared so disjoint writes can run concurrently in one checkout, upgrading to a whole-worktree exclusive claim if any scoped path equals or is an ancestor of the worktree root. It cannot be combined with `--read-only`; without `--auto`, it claims the scoped paths exclusively alongside any explicit `--claim` resources.
 
 ### Lease classes
 

@@ -101,6 +101,11 @@ pub enum Command {
         #[arg(long = "claim", help = "Additional resource to claim")]
         claims: Vec<String>,
         #[arg(
+            long = "scoped-path",
+            help = "Claim each scoped path exclusively; with --auto, share the worktree unless a path covers its root (cannot combine with --read-only)"
+        )]
+        scoped_paths: Vec<String>,
+        #[arg(
             long,
             help = "Lease class: resident, normal, or opportunistic (default: normal)"
         )]
@@ -416,20 +421,34 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             auto,
             read_only,
             claims,
+            scoped_paths,
             class,
             ttl,
             wait,
             reason,
             command,
         } => {
+            if read_only && !scoped_paths.is_empty() {
+                return Err(Error::Usage(
+                    "--scoped-path cannot be combined with --read-only".into(),
+                ));
+            }
             let store = Store::open(config.clone())?;
             let class = parse_class(class.as_deref())?;
             let mut resources = parse_resources(&claims, &config, &cwd, None)?;
-            enrich_worktree_metadata(&mut resources, &config);
             if auto {
-                let mut auto_claims = auto_claims(&config, &cwd, read_only)?;
-                resources.append(&mut auto_claims);
+                if scoped_paths.is_empty() {
+                    let mut auto_claims = auto_claims(&config, &cwd, read_only)?;
+                    resources.append(&mut auto_claims);
+                } else {
+                    resources.extend(scoped_path_auto_claims(&config, &cwd, &scoped_paths)?);
+                }
+            } else if !scoped_paths.is_empty() {
+                for spec in &scoped_paths {
+                    resources.push(resolve_scoped_path(spec, &config, &cwd)?);
+                }
             }
+            enrich_worktree_metadata(&mut resources, &config);
             if resources.is_empty() {
                 return Err(Error::Usage(
                     "run requires --auto or at least one --claim".into(),
@@ -442,11 +461,12 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             };
             let ttl = parse_ttl(ttl.as_deref(), default_ttl)?;
             let wait = parse_ttl(wait.as_deref(), config.defaults.wait)?;
+            let claims = Resource::dedupe(resources);
             let code = supervisor::run(
                 &store,
                 RunOptions {
                     command,
-                    claims: Resource::dedupe(resources),
+                    claims,
                     class,
                     agent: agent.id.clone(),
                     agent_pid: Some((agent.pid, agent.pid_start.clone().unwrap_or_default())),
@@ -858,6 +878,63 @@ pub fn auto_claims(config: &Config, cwd: &Path, read_only: bool) -> Result<Vec<R
         }
         resources.push(resource);
     }
+    Ok(resources)
+}
+
+fn resolve_scoped_path(spec: &str, config: &Config, cwd: &Path) -> Result<Resource> {
+    let mut resource = Resource::parse(&format!("path:{spec}"), config, cwd)?;
+    resource.mode = Mode::Exclusive;
+    resource.exact = false;
+    Ok(resource)
+}
+
+fn scoped_path_auto_claims(
+    config: &Config,
+    cwd: &Path,
+    scoped_paths: &[String],
+) -> Result<Vec<Resource>> {
+    let scoped = scoped_paths
+        .iter()
+        .map(|spec| resolve_scoped_path(spec, config, cwd))
+        .collect::<Result<Vec<_>>>()?;
+    let shared_auto = auto_claims(config, cwd, true)?;
+
+    let worktree_roots = shared_auto
+        .iter()
+        .filter(|resource| resource.kind == Kind::Path && resource.is_worktree())
+        .map(|resource| resource.key.as_str())
+        .collect::<Vec<_>>();
+    let root_keys = if worktree_roots.is_empty() {
+        shared_auto
+            .iter()
+            .filter(|resource| resource.kind == Kind::Path)
+            .map(|resource| resource.key.as_str())
+            .collect::<Vec<_>>()
+    } else {
+        worktree_roots
+    };
+
+    if scoped.iter().any(|resource| {
+        root_keys
+            .iter()
+            .any(|root| Path::new(root).starts_with(Path::new(&resource.key)))
+    }) {
+        return auto_claims(config, cwd, false);
+    }
+
+    let mut resources = Vec::new();
+    for resource in shared_auto {
+        let conflicts_with_scoped = resource.kind == Kind::Path
+            && !resource.exact
+            && scoped.iter().any(|scoped| {
+                Path::new(&scoped.key).starts_with(Path::new(&resource.key))
+                    && scoped.key != resource.key
+            });
+        if !conflicts_with_scoped {
+            resources.push(resource);
+        }
+    }
+    resources.extend(scoped);
     Ok(resources)
 }
 
