@@ -31,12 +31,57 @@ CHECKS: dict[str, list[tuple[str, list[str]]]] = {
             [sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-v"],
         ),
     ],
+    "oracle": [
+        ("oracle-tests", ["cargo", "test", "--test", "oracle_arbiter"]),
+        (
+            "doctor",
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--",
+                "--state-dir",
+                "build/reports/oracle/state",
+                "--config",
+                "build/reports/oracle/config.toml",
+                "--json",
+                "doctor",
+            ],
+        ),
+        (
+            "scan",
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--",
+                "--state-dir",
+                "build/reports/oracle/state",
+                "--config",
+                "build/reports/oracle/config.toml",
+                "--json",
+                "scan",
+                "--root",
+                "build/reports/oracle/scan-root",
+                "--no-dirty",
+                "--check",
+            ],
+        ),
+    ],
 }
 
 SCOPE = (
     "Proves formatting, lint, and the Rust/Python test suites on this host. "
     "Does not prove live launchd restart behavior, cross-host coordination, "
     "or enforcement against agents that bypass Arbiter entry points."
+)
+
+ORACLE_SCOPE = (
+    "Proves the ARB-ORACLE-01 through ARB-ORACLE-10 behavioral contract through "
+    "the built CLI, direct SQLite corruption probes, an isolated doctor check, "
+    "and an isolated clean scan. Does not prove live launchd restart behavior, "
+    "cross-host coordination, or enforcement against agents that bypass "
+    "Arbiter entry points."
 )
 
 
@@ -91,7 +136,7 @@ def build_receipt(
         "source_revision": revision,
         "dirty": dirty,
         "mode": mode,
-        "scope": SCOPE,
+        "scope": ORACLE_SCOPE if mode == "oracle" else SCOPE,
         "checks": checks,
         "passed": bool(checks) and all(check["exit_code"] == 0 for check in checks),
     }
@@ -111,6 +156,10 @@ def main() -> int:
     report_dir = root / "build/reports" / args.mode
     receipt_path = report_dir / "receipt.json"
     report_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "oracle":
+        (report_dir / "state").mkdir(parents=True, exist_ok=True)
+        (report_dir / "scan-root").mkdir(parents=True, exist_ok=True)
+        (report_dir / "config.toml").write_text("")
     # An interrupted run must not leave a stale PASS behind.
     receipt_path.unlink(missing_ok=True)
 

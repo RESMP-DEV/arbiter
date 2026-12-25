@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -41,6 +41,16 @@ impl LeaseClass {
             "opportunistic" => Some(Self::Opportunistic),
             _ => None,
         }
+    }
+
+    /// Strict parse for persisted rows. A corrupt or unknown class is an
+    /// error instead of silently downgrading resident protection to normal.
+    pub fn parse_strict(raw: &str) -> Result<Self> {
+        Self::parse(raw).ok_or_else(|| {
+            Error::Failed(format!(
+                "corrupt lease class {raw:?}; expected resident, normal, or opportunistic"
+            ))
+        })
     }
 
     pub fn as_str(self) -> &'static str {
@@ -269,13 +279,13 @@ impl Store {
         let started = Instant::now();
         let deadline = started + request.wait;
         let waiter_id = if request.wait > Duration::ZERO {
-            Some(self.insert_waiter(&request)?)
+            Some(retry_busy(deadline, || self.insert_waiter(&request))?)
         } else {
             None
         };
 
         loop {
-            let outcome = self.try_claim(&request, waiter_id.as_deref())?;
+            let outcome = retry_busy(deadline, || self.try_claim(&request, waiter_id.as_deref()))?;
             match outcome {
                 TryClaim::Acquired(mut result) => {
                     if waiter_id.is_some() {
@@ -634,7 +644,8 @@ impl Store {
             if !alive {
                 continue;
             }
-            let other_class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            let other_class = LeaseClass::parse_strict(&class_raw)
+                .map_err(|err| Error::Failed(format!("waiter {id}: {err}")))?;
             let higher = other_class.rank() < class.rank();
             let same_rank_earlier = waiter_id.is_some()
                 && other_class.rank() == class.rank()
@@ -691,7 +702,8 @@ impl Store {
         let mut doomed = Vec::new();
         for row in rows {
             let (id, other_agent, resources_raw, class_raw) = row?;
-            let other_class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            let other_class = LeaseClass::parse_strict(&class_raw)
+                .map_err(|err| Error::Failed(format!("waiter {id}: {err}")))?;
             // Only opportunistic waiters yield. Normal and resident waiters
             // are never superseded, whatever the demanding class is.
             if other_class != LeaseClass::Opportunistic {
@@ -768,8 +780,10 @@ impl Store {
         let mut stmt = tx.prepare(
             "SELECT id, group_id, agent, display, pid, pid_start, expires_at, class FROM leases",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
+        let mut rows = stmt.query([])?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next()? {
+            candidates.push((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
@@ -778,9 +792,9 @@ impl Store {
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, f64>(6)?,
                 row.get::<_, String>(7)?,
-            ))
-        })?;
-        let candidates: Vec<_> = rows.filter_map(std::result::Result::ok).collect();
+            ));
+        }
+        drop(rows);
         drop(stmt);
         let mut expired = Vec::new();
         for (id, group_id, agent, display, pid, pid_start, expires_at, class_raw) in candidates {
@@ -789,7 +803,10 @@ impl Store {
                 None => false,
             };
             let dead = pid.is_some() && !holder_alive;
-            let class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            // Fail closed: a corrupt class must not downgrade resident
+            // protection through the reaper's TTL/liveness decision.
+            let class = LeaseClass::parse_strict(&class_raw)
+                .map_err(|err| Error::Failed(format!("lease {id}: {err}")))?;
             // A resident lease with a live bound holder is not reaped on TTL
             // expiry: the holder's liveness bounds it, so a lost heartbeat or
             // a long-running child cannot silently drop protection. A dead
@@ -825,16 +842,18 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT id, agent, pid, pid_start, expires_at FROM waiters WHERE host_name = ?1",
             )?;
-            let rows = stmt.query_map(params![self.host], |row| {
-                Ok((
+            let mut rows = stmt.query(params![self.host])?;
+            let mut waiters = Vec::new();
+            while let Some(row) = rows.next()? {
+                waiters.push((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<u32>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, f64>(4)?,
-                ))
-            })?;
-            rows.filter_map(std::result::Result::ok).collect()
+                ));
+            }
+            waiters
         };
         for (id, agent, pid, pid_start, expires_at) in waiters {
             let dead = match pid {
@@ -861,8 +880,12 @@ impl Store {
             "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
              FROM leases WHERE host_name = ?1 ORDER BY created_at ASC",
         )?;
-        let rows = stmt.query_map(params![self.host], row_to_lease)?;
-        Ok(rows.filter_map(std::result::Result::ok).collect())
+        let mut rows = stmt.query(params![self.host])?;
+        let mut leases = Vec::new();
+        while let Some(row) = rows.next()? {
+            leases.push(row_to_lease(row)?);
+        }
+        Ok(leases)
     }
 
     pub fn active(&self) -> Result<Vec<Lease>> {
@@ -906,8 +929,12 @@ impl Store {
             "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
              FROM leases WHERE group_id = ?1 OR id = ?1",
         )?;
-        let rows = stmt.query_map(params![group_or_id], row_to_lease)?;
-        let leases: Vec<Lease> = rows.filter_map(std::result::Result::ok).collect();
+        let mut rows = stmt.query(params![group_or_id])?;
+        let mut leases = Vec::new();
+        while let Some(row) = rows.next()? {
+            leases.push(row_to_lease(row)?);
+        }
+        drop(rows);
         drop(stmt);
         if leases.is_empty() {
             return Err(Error::Failed(format!(
@@ -970,8 +997,11 @@ impl Store {
             "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
              FROM leases WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![lease_id], row_to_lease)?;
-        let lease = rows.next().transpose()?;
+        let mut rows = stmt.query(params![lease_id])?;
+        let lease = match rows.next()? {
+            Some(row) => Some(row_to_lease(row)?),
+            None => None,
+        };
         drop(rows);
         drop(stmt);
         let Some(lease) = lease else {
@@ -1012,17 +1042,48 @@ impl Store {
         if mine.is_empty() {
             return Ok(Vec::new());
         }
+        let groups: BTreeSet<String> = mine.into_iter().map(|l| l.group_id).collect();
+        self.release_groups(groups, agent, false, true)
+    }
+
+    /// Operator-wide forced release. Mirrors `release --all --force`: resident
+    /// groups stay unless `include_resident` is set. Per-group errors are
+    /// surfaced instead of silently producing a successful partial release.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn release_all_force(&self, agent: &str, include_resident: bool) -> Result<Vec<Lease>> {
+        let groups: BTreeSet<String> = self
+            .active()?
+            .into_iter()
+            .filter(|l| include_resident || l.class != LeaseClass::Resident)
+            .map(|l| l.group_id)
+            .collect();
+        self.release_groups(groups, agent, true, true)
+    }
+
+    fn release_groups(
+        &self,
+        groups: BTreeSet<String>,
+        agent: &str,
+        force: bool,
+        include_resident: bool,
+    ) -> Result<Vec<Lease>> {
         let mut released = Vec::new();
-        let mut groups = BTreeMap::new();
-        for lease in mine {
-            groups.insert(lease.group_id.clone(), ());
-        }
-        for group in groups.keys() {
-            if let Ok(mut leases) = self.release(group, agent, false, true) {
-                released.append(&mut leases);
+        let mut errors = Vec::new();
+        for group in groups {
+            match self.release(&group, agent, force, include_resident) {
+                Ok(mut leases) => released.append(&mut leases),
+                Err(err) => errors.push(format!("{group}: {err}")),
             }
         }
-        Ok(released)
+        if errors.is_empty() {
+            Ok(released)
+        } else {
+            Err(Error::Failed(format!(
+                "release failed for {} group(s): {}",
+                errors.len(),
+                errors.join("; ")
+            )))
+        }
     }
 
     pub fn renew(&self, group_or_id: &str, agent: &str, ttl: Duration) -> Result<usize> {
@@ -1032,10 +1093,12 @@ impl Store {
             "SELECT id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class
              FROM leases WHERE (group_id = ?1 OR id = ?1) AND agent = ?2",
         )?;
-        let leases: Vec<Lease> = stmt
-            .query_map(params![group_or_id, agent], row_to_lease)?
-            .filter_map(std::result::Result::ok)
-            .collect();
+        let mut rows = stmt.query(params![group_or_id, agent])?;
+        let mut leases = Vec::new();
+        while let Some(row) = rows.next()? {
+            leases.push(row_to_lease(row)?);
+        }
+        drop(rows);
         drop(stmt);
         if leases.is_empty() {
             return Err(Error::NotOwner(format!(
@@ -1110,7 +1173,7 @@ impl Store {
         })?;
         for row in rows {
             let (resources_raw, pid, pid_start, class_raw) = row?;
-            let class = LeaseClass::parse(&class_raw).unwrap_or_default();
+            let class = LeaseClass::parse_strict(&class_raw)?;
             if class == LeaseClass::Opportunistic {
                 continue;
             }
@@ -1145,19 +1208,29 @@ impl Store {
             )
             .optional()?;
         let Some(raw) = raw else {
-            return Ok(());
+            return Err(Error::Failed(format!(
+                "no lease {lease_id} exists; cannot update metadata"
+            )));
         };
-        let mut meta: serde_json::Value =
-            serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+        let mut meta: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+            Error::Failed(format!(
+                "lease {lease_id} has corrupt metadata JSON ({err}); refusing to overwrite it"
+            ))
+        })?;
         if let (Some(object), Some(patch)) = (meta.as_object_mut(), patch.as_object()) {
             for (key, value) in patch {
                 object.insert(key.clone(), value.clone());
             }
         }
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE leases SET meta = ?1 WHERE id = ?2",
             params![meta.to_string(), lease_id],
         )?;
+        if changed == 0 {
+            return Err(Error::Failed(format!(
+                "no rows updated; lease {lease_id} vanished before the metadata write"
+            )));
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1239,19 +1312,23 @@ impl Store {
             "SELECT id, agent, resources, requested_at, expires_at, class
              FROM waiters WHERE host_name = ?1 ORDER BY requested_at ASC",
         )?;
-        let rows = stmt.query_map(params![self.host], |row| {
-            let raw: String = row.get(2)?;
+        let mut rows = stmt.query(params![self.host])?;
+        let mut waiters = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let resources_raw: String = row.get(2)?;
             let class_raw: String = row.get(5)?;
-            Ok(Waiter {
-                id: row.get(0)?,
+            waiters.push(Waiter {
+                id: id.clone(),
                 agent: row.get(1)?,
-                resources: serde_json::from_str(&raw).unwrap_or_default(),
+                resources: serde_json::from_str(&resources_raw).unwrap_or_default(),
                 requested_at: row.get(3)?,
                 expires_at: row.get(4)?,
-                class: LeaseClass::parse(&class_raw).unwrap_or_default(),
-            })
-        })?;
-        Ok(rows.filter_map(std::result::Result::ok).collect())
+                class: LeaseClass::parse_strict(&class_raw)
+                    .map_err(|err| Error::Failed(format!("waiter {id}: {err}")))?,
+            });
+        }
+        Ok(waiters)
     }
 
     pub fn quick_check(&self) -> Result<String> {
@@ -1411,20 +1488,22 @@ enum WaiterPrecedence {
     HigherRank,
 }
 
-fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
+fn row_to_lease(row: &rusqlite::Row<'_>) -> Result<Lease> {
     let kind_raw: String = row.get(3)?;
     let mode_raw: String = row.get(6)?;
     let meta_raw: String = row.get(10)?;
     let class_raw: String = row.get(17)?;
+    let id: String = row.get(0)?;
     Ok(Lease {
-        id: row.get(0)?,
+        id: id.clone(),
         group_id: row.get(1)?,
         agent: row.get(2)?,
         kind: Kind::parse(&kind_raw).unwrap_or(Kind::Name),
         key: row.get(4)?,
         display: row.get(5)?,
         mode: Mode::parse(&mode_raw).unwrap_or(Mode::Exclusive),
-        class: LeaseClass::parse(&class_raw).unwrap_or_default(),
+        class: LeaseClass::parse_strict(&class_raw)
+            .map_err(|err| Error::Failed(format!("lease {id}: {err}")))?,
         exact: row.get::<_, i64>(7)? != 0,
         host: row.get(8)?,
         proto: row.get(9)?,
@@ -1447,6 +1526,38 @@ fn format_conflicts(conflicts: &[Conflict]) -> String {
         .map(Conflict::describe)
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// True only for transient SQLite contention. Non-BUSY/LOCKED errors must
+/// surface unchanged and are never retried.
+fn is_busy_or_locked(err: &Error) -> bool {
+    let Error::Db(rusqlite::Error::SqliteFailure(ffi_error, _)) = err else {
+        return false;
+    };
+    matches!(
+        ffi_error.code,
+        rusqlite::ffi::ErrorCode::DatabaseBusy | rusqlite::ffi::ErrorCode::DatabaseLocked
+    )
+}
+
+const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Run a claim-path database operation until it succeeds or the caller's
+/// wait budget expires. Only SQLite BUSY/LOCKED errors are retried.
+fn retry_busy<T>(deadline: Instant, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_busy_or_locked(&err) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                thread::sleep(BUSY_RETRY_INTERVAL.min(remaining));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn now() -> f64 {
@@ -1529,6 +1640,92 @@ mod tests {
         conn
     }
 
+    fn test_store() -> Store {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_DDL).unwrap();
+        Store {
+            conn,
+            config: Config::default(),
+            host: "test-host".into(),
+            path: PathBuf::from("state.sqlite3"),
+        }
+    }
+
+    /// Schema matching the current shape but without the class CHECK
+    /// constraints, so a test can represent a corrupt historical row.
+    fn corrupt_class_store() -> Store {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE leases (
+                id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                display TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                exact INTEGER NOT NULL DEFAULT 0,
+                host TEXT,
+                proto TEXT,
+                meta TEXT NOT NULL,
+                pid INTEGER,
+                pid_start TEXT,
+                host_name TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                heartbeat_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                class TEXT NOT NULL DEFAULT 'normal'
+            );
+            CREATE TABLE waiters (
+                id TEXT PRIMARY KEY,
+                agent TEXT NOT NULL,
+                resources TEXT NOT NULL,
+                host_name TEXT NOT NULL,
+                pid INTEGER,
+                pid_start TEXT,
+                requested_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                class TEXT NOT NULL DEFAULT 'normal'
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                kind TEXT NOT NULL,
+                agent TEXT,
+                lease_id TEXT,
+                resources TEXT,
+                detail TEXT
+            );
+            "#,
+        )
+        .unwrap();
+        Store {
+            conn,
+            config: Config::default(),
+            host: "test-host".into(),
+            path: PathBuf::from("state.sqlite3"),
+        }
+    }
+
+    fn insert_lease(store: &Store, id: &str, group: &str, agent: &str, class: &str, meta: &str) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO leases (id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class)
+                 VALUES (?1, ?2, ?3, 'name', ?4, ?5, 'exclusive', 0, NULL, NULL, ?6, NULL, NULL, ?7, 1.0, 1.0, 9999999999.0, ?8)",
+                params![id, group, agent, id, format!("name:{id}"), meta, &store.host, class],
+            )
+            .unwrap();
+    }
+
+    fn lease_count(store: &Store) -> i64 {
+        store
+            .conn
+            .query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn class_rank_and_roundtrip() {
         for raw in ["resident", "normal", "opportunistic"] {
@@ -1537,9 +1734,288 @@ mod tests {
         }
         assert_eq!(LeaseClass::parse("RESIDENT"), Some(LeaseClass::Resident));
         assert_eq!(LeaseClass::parse("bogus"), None);
+        assert!(LeaseClass::parse_strict("bogus").is_err());
+        assert_eq!(
+            LeaseClass::parse_strict("RESIDENT").unwrap(),
+            LeaseClass::Resident
+        );
         assert!(LeaseClass::Resident.rank() < LeaseClass::Normal.rank());
         assert!(LeaseClass::Normal.rank() < LeaseClass::Opportunistic.rank());
         assert_eq!(LeaseClass::default(), LeaseClass::Normal);
+    }
+
+    #[test]
+    fn corrupt_lease_class_fails_closed_instead_of_defaulting_to_normal() {
+        let store = corrupt_class_store();
+        insert_lease(&store, "lease-bad", "group-bad", "agent:a", "bogus", "{}");
+
+        let err = store.active().unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt lease class"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn corrupt_waiter_class_fails_closed_in_status_and_claim() {
+        let store = corrupt_class_store();
+        store
+            .conn
+            .execute(
+                "INSERT INTO waiters (id, agent, resources, host_name, pid, pid_start, requested_at, expires_at, class)
+                 VALUES ('waiter-bad', 'agent:a', '[]', ?1, NULL, NULL, 1.0, 9999999999.0, 'bogus')",
+                params![&store.host],
+            )
+            .unwrap();
+
+        let err = store.waiters().unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt lease class"),
+            "unexpected error: {err}"
+        );
+
+        let request = ClaimRequest {
+            agent: "agent:claimer".into(),
+            resources: vec![Resource {
+                kind: Kind::Name,
+                key: "k".into(),
+                display: "name:k".into(),
+                mode: Mode::Exclusive,
+                exact: false,
+                host: None,
+                proto: None,
+                meta: serde_json::json!({}),
+            }],
+            class: LeaseClass::Normal,
+            ttl: Duration::from_secs(60),
+            wait: Duration::ZERO,
+            reason: "test".into(),
+            pid: None,
+            agent_pid: None,
+            command: None,
+        };
+        let err = store.claim(request).unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt lease class"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn update_lease_meta_merges_into_existing_object() {
+        let store = test_store();
+        insert_lease(
+            &store,
+            "lease-meta",
+            "group-meta",
+            "agent:a",
+            "normal",
+            r#"{"reason":"first"}"#,
+        );
+
+        store
+            .update_lease_meta("lease-meta", serde_json::json!({"note": "second"}))
+            .unwrap();
+
+        let raw: String = store
+            .conn
+            .query_row(
+                "SELECT meta FROM leases WHERE id = 'lease-meta'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(meta["reason"], "first");
+        assert_eq!(meta["note"], "second");
+    }
+
+    #[test]
+    fn update_lease_meta_errors_on_missing_lease() {
+        let store = test_store();
+        let err = store
+            .update_lease_meta("missing", serde_json::json!({"a": 1}))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no lease missing"),
+            "unexpected error: {err}"
+        );
+        assert!(matches!(err, Error::Failed(_)));
+    }
+
+    #[test]
+    fn update_lease_meta_errors_on_corrupt_meta_without_resetting_it() {
+        let store = test_store();
+        insert_lease(
+            &store,
+            "lease-corrupt",
+            "group-corrupt",
+            "agent:a",
+            "normal",
+            "{not json",
+        );
+
+        let err = store
+            .update_lease_meta("lease-corrupt", serde_json::json!({"a": 1}))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt metadata"),
+            "unexpected error: {err}"
+        );
+
+        let raw: String = store
+            .conn
+            .query_row(
+                "SELECT meta FROM leases WHERE id = 'lease-corrupt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, "{not json");
+    }
+
+    #[test]
+    fn release_mine_releases_owned_groups_and_skips_resident() {
+        let store = test_store();
+        insert_lease(&store, "lease-1", "group-1", "agent:a", "normal", "{}");
+        insert_lease(&store, "lease-2", "group-2", "agent:a", "resident", "{}");
+        insert_lease(&store, "lease-3", "group-3", "agent:b", "normal", "{}");
+
+        let released = store.release_mine("agent:a", false).unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, "lease-1");
+        assert_eq!(lease_count(&store), 2);
+
+        let released = store.release_mine("agent:a", true).unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, "lease-2");
+        assert_eq!(lease_count(&store), 1);
+        assert_eq!(store.active().unwrap()[0].id, "lease-3");
+    }
+
+    #[test]
+    fn release_mine_surfaces_group_errors() {
+        let store = test_store();
+        insert_lease(&store, "lease-1", "group-1", "agent:a", "normal", "{}");
+        insert_lease(&store, "lease-2", "group-2", "agent:a", "normal", "{}");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER block_delete BEFORE DELETE ON leases
+                 WHEN OLD.id = 'lease-1'
+                 BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+            )
+            .unwrap();
+
+        let err = store.release_mine("agent:a", false).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("group-1"), "unexpected error: {message}");
+        assert!(
+            message.contains("delete blocked"),
+            "unexpected error: {message}"
+        );
+        // The sibling group still releases; only the failing group remains.
+        assert_eq!(lease_count(&store), 1);
+        assert_eq!(store.active().unwrap()[0].id, "lease-1");
+    }
+
+    #[test]
+    fn release_all_force_skips_resident_and_ignores_owner() {
+        let store = test_store();
+        insert_lease(&store, "lease-1", "group-1", "agent:a", "normal", "{}");
+        insert_lease(&store, "lease-2", "group-2", "agent:b", "normal", "{}");
+        insert_lease(&store, "lease-3", "group-3", "agent:b", "resident", "{}");
+
+        let released = store.release_all_force("operator", false).unwrap();
+        assert_eq!(released.len(), 2);
+        assert_eq!(lease_count(&store), 1);
+
+        let released = store.release_all_force("operator", true).unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].class, LeaseClass::Resident);
+        assert_eq!(lease_count(&store), 0);
+    }
+
+    #[test]
+    fn release_all_force_surfaces_group_errors() {
+        let store = test_store();
+        insert_lease(&store, "lease-1", "group-1", "agent:a", "normal", "{}");
+        insert_lease(&store, "lease-2", "group-2", "agent:b", "normal", "{}");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER block_delete BEFORE DELETE ON leases
+                 WHEN OLD.id = 'lease-2'
+                 BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+            )
+            .unwrap();
+
+        let err = store.release_all_force("operator", false).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("group-2"), "unexpected error: {message}");
+        assert!(
+            message.contains("delete blocked"),
+            "unexpected error: {message}"
+        );
+        // The other group still releases; only the failing group remains.
+        assert_eq!(lease_count(&store), 1);
+        assert_eq!(store.active().unwrap()[0].id, "lease-2");
+    }
+
+    fn busy_error() -> Error {
+        Error::Db(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".into()),
+        ))
+    }
+
+    fn locked_error() -> Error {
+        Error::Db(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            Some("database table is locked".into()),
+        ))
+    }
+
+    #[test]
+    fn busy_retry_retries_only_busy_within_budget() {
+        assert!(is_busy_or_locked(&busy_error()));
+        assert!(is_busy_or_locked(&locked_error()));
+        assert!(!is_busy_or_locked(&Error::Usage("not transient".into())));
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut attempts = 0;
+        let value = retry_busy(deadline, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(busy_error())
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let err = retry_busy(deadline, || -> Result<()> {
+            attempts += 1;
+            Err(Error::Usage("not transient".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Usage(_)));
+        assert_eq!(attempts, 1, "non-BUSY errors must not be retried");
+
+        // Past the deadline, a BUSY error returns immediately without hanging.
+        let started = Instant::now();
+        let mut attempts = 0;
+        let err = retry_busy(started, || -> Result<()> {
+            attempts += 1;
+            Err(busy_error())
+        })
+        .unwrap_err();
+        assert!(is_busy_or_locked(&err));
+        assert_eq!(attempts, 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

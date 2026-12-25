@@ -17,3 +17,6 @@ lint:
 
 scan:
     cargo run --quiet -- scan
+
+oracle:
+    python3 scripts/check.py --mode oracle

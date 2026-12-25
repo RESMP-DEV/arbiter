@@ -585,6 +585,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             }
         }
         Command::Log { since, limit } => {
+            let limit = checked_event_limit(limit)?;
             let store = Store::open(config.clone())?;
             let since = match since {
                 Some(raw) => {
@@ -881,11 +882,51 @@ pub fn auto_claims(config: &Config, cwd: &Path, read_only: bool) -> Result<Vec<R
     Ok(resources)
 }
 
+/// Mode modifiers that `Resource::parse` would strip from a kind-prefixed spec.
+/// Scoped paths are plain paths, so these are rejected instead of silently
+/// applying or overwriting the requested mode.
+const SCOPED_PATH_MODIFIER_SUFFIXES: [&str; 5] = [":ro", ":rw", ":shared", ":exclusive", ":exact"];
+
+fn checked_event_limit(limit: usize) -> Result<usize> {
+    if limit > i64::MAX as usize {
+        return Err(Error::Usage(format!(
+            "--limit {limit} exceeds the maximum supported value of {}",
+            i64::MAX
+        )));
+    }
+    Ok(limit)
+}
+
 fn resolve_scoped_path(spec: &str, config: &Config, cwd: &Path) -> Result<Resource> {
+    let spec = spec.trim();
+    reject_scoped_path_modifiers(spec)?;
+    reject_scoped_path_prefixes(spec)?;
     let mut resource = Resource::parse(&format!("path:{spec}"), config, cwd)?;
     resource.mode = Mode::Exclusive;
     resource.exact = false;
     Ok(resource)
+}
+
+fn reject_scoped_path_modifiers(spec: &str) -> Result<()> {
+    for suffix in SCOPED_PATH_MODIFIER_SUFFIXES {
+        if spec.ends_with(suffix) {
+            return Err(Error::Usage(format!(
+                "--scoped-path {spec:?} must be a plain path; remove the {suffix:?} modifier"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reject_scoped_path_prefixes(spec: &str) -> Result<()> {
+    if let Some((head, _)) = spec.split_once(':') {
+        if Kind::parse(head).is_some() {
+            return Err(Error::Usage(format!(
+                "--scoped-path {spec:?} must be a plain path; use --claim for {head:?} resources"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn scoped_path_auto_claims(
@@ -1076,4 +1117,85 @@ fn which_git() -> Option<PathBuf> {
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_path_accepts_plain_paths() {
+        let config = Config::default();
+        let cwd = Path::new("/tmp");
+
+        for spec in ["/tmp/arbiter-scoped-plain", "arbiter-scoped-relative"] {
+            let resource = resolve_scoped_path(spec, &config, cwd)
+                .unwrap_or_else(|error| panic!("expected {spec:?} to parse: {error:?}"));
+            assert_eq!(resource.kind, Kind::Path);
+            assert_eq!(resource.mode, Mode::Exclusive);
+            assert!(!resource.exact);
+        }
+    }
+
+    #[test]
+    fn scoped_path_rejects_modifier_suffixes() {
+        let config = Config::default();
+        let cwd = Path::new("/tmp");
+
+        for spec in [
+            "/tmp/scoped:ro",
+            "/tmp/scoped:rw",
+            "/tmp/scoped:shared",
+            "/tmp/scoped:exclusive",
+            "/tmp/scoped:exact",
+        ] {
+            match resolve_scoped_path(spec, &config, cwd) {
+                Err(Error::Usage(_)) => {}
+                other => panic!("expected Usage for {spec:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_path_rejects_resource_prefixes() {
+        let config = Config::default();
+        let cwd = Path::new("/tmp");
+
+        for spec in [
+            "port:3456",
+            "service:foo",
+            "path:/tmp/scoped",
+            "worktree:/tmp/scoped",
+            "cache:uv",
+            "refs:/repo/.git",
+            "device:gpu0",
+            "name:shared",
+            "pool:worker",
+        ] {
+            match resolve_scoped_path(spec, &config, cwd) {
+                Err(Error::Usage(_)) => {}
+                other => panic!("expected Usage for {spec:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn event_limit_rejects_values_above_i64_max() {
+        assert_eq!(checked_event_limit(0).unwrap(), 0);
+        assert_eq!(checked_event_limit(50).unwrap(), 50);
+        assert_eq!(
+            checked_event_limit(i64::MAX as usize).unwrap(),
+            i64::MAX as usize
+        );
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            for limit in [i64::MAX as usize + 1, u64::MAX as usize, usize::MAX] {
+                match checked_event_limit(limit) {
+                    Err(Error::Usage(_)) => {}
+                    other => panic!("expected Usage for limit {limit}, got {other:?}"),
+                }
+            }
+        }
+    }
 }
