@@ -283,23 +283,56 @@ impl Resource {
     }
 
     pub fn dedupe(mut resources: Vec<Resource>) -> Vec<Resource> {
+        // Group entries that describe the same claim (kind, key, host, proto)
+        // and sort each group strongest-first: Exclusive before Shared and
+        // broad coverage (exact = false) before narrow (exact = true).
         resources.sort_by(|a, b| {
-            (a.kind.as_str(), &a.key, a.mode.as_str()).cmp(&(
-                b.kind.as_str(),
-                &b.key,
-                b.mode.as_str(),
-            ))
+            (
+                a.kind.as_str(),
+                &a.key,
+                &a.host,
+                &a.proto,
+                // Exclusive (false) sorts before Shared (true).
+                matches!(a.mode, Mode::Shared),
+                a.exact,
+            )
+                .cmp(&(
+                    b.kind.as_str(),
+                    &b.key,
+                    &b.host,
+                    &b.proto,
+                    matches!(b.mode, Mode::Shared),
+                    b.exact,
+                ))
         });
         resources.dedup_by(|a, b| {
-            if a.kind != b.kind || a.key != b.key {
+            if a.kind != b.kind || a.key != b.key || a.host != b.host || a.proto != b.proto {
                 return false;
             }
-            // Keep the stronger mode and the narrower scope.
-            if a.mode == Mode::Shared && b.mode == Mode::Exclusive {
-                a.mode = Mode::Exclusive;
+            // `dedup_by` passes the element to drop as `a` and the element to
+            // keep as `b`, so merge into `b` to strengthen the survivor and
+            // carry over metadata (notably `worktree` identity and branch)
+            // that only the dropped entry carried.
+            if a.is_worktree() {
+                if let Some(target) = b.meta.as_object_mut() {
+                    target.insert("worktree".into(), serde_json::Value::Bool(true));
+                }
+            }
+            if a.mode == Mode::Exclusive && b.mode == Mode::Shared {
+                b.mode = Mode::Exclusive;
             }
             if a.exact != b.exact {
-                a.exact = false;
+                b.exact = false;
+            }
+            if let Some(target) = b.meta.as_object_mut() {
+                if let Some(source) = a.meta.as_object() {
+                    for (key, value) in source {
+                        target.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+            if a.is_worktree() && b.display != a.display {
+                b.display = a.display.clone();
             }
             true
         });
@@ -546,6 +579,114 @@ mod tests {
         let deduped = Resource::dedupe(resources);
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0].mode, Mode::Exclusive);
+    }
+
+    #[test]
+    fn dedupe_keeps_strongest_mode_for_both_input_orders() {
+        let ro = parse("path:/repo:ro");
+        let rw = parse("path:/repo:rw");
+        for resources in [
+            vec![ro.clone(), rw.clone()],
+            vec![rw.clone(), ro.clone()],
+            // Longer runs must converge on one Exclusive claim as well.
+            vec![ro.clone(), rw.clone(), ro.clone()],
+        ] {
+            let deduped = Resource::dedupe(resources);
+            assert_eq!(deduped.len(), 1);
+            assert_eq!(deduped[0].mode, Mode::Exclusive);
+        }
+    }
+
+    #[test]
+    fn dedupe_preserves_worktree_metadata_and_branch() {
+        let worktree = {
+            let mut resource =
+                Resource::parse("worktree:/repo", &config(), Path::new("/tmp")).unwrap();
+            resource
+                .meta
+                .as_object_mut()
+                .unwrap()
+                .insert("branch".into(), serde_json::Value::String("main".into()));
+            resource
+        };
+        let plain = Resource::parse("path:/repo", &config(), Path::new("/tmp")).unwrap();
+        assert!(!plain.exact, "a plain path claim covers descendants");
+        assert!(!plain.is_worktree());
+
+        for resources in [
+            vec![worktree.clone(), plain.clone()],
+            vec![plain.clone(), worktree.clone()],
+        ] {
+            let deduped = Resource::dedupe(resources);
+            assert_eq!(deduped.len(), 1);
+            assert!(deduped[0].is_worktree());
+            assert!(!deduped[0].exact, "broad path coverage must survive");
+            assert_eq!(deduped[0].mode, Mode::Exclusive);
+            assert_eq!(deduped[0].meta["branch"], "main");
+            assert_eq!(deduped[0].display, "worktree:/repo");
+        }
+    }
+
+    #[test]
+    fn dedupe_keeps_broadest_coverage_for_both_input_orders() {
+        let narrow = parse("path:/repo:exact");
+        let broad = parse("path:/repo");
+        assert!(narrow.exact);
+        assert!(!broad.exact);
+        for resources in [
+            vec![narrow.clone(), broad.clone()],
+            vec![broad.clone(), narrow.clone()],
+            vec![narrow.clone(), broad.clone(), narrow.clone()],
+        ] {
+            let deduped = Resource::dedupe(resources);
+            assert_eq!(deduped.len(), 1);
+            assert!(!deduped[0].exact);
+            // Broad coverage still claims descendants.
+            assert!(deduped[0].conflicts_with(&parse("path:/repo/src"), true));
+        }
+    }
+
+    #[test]
+    fn dedupe_merges_ports_only_when_host_and_proto_match() {
+        let local_a = parse("port:8000@127.0.0.1");
+        let local_b = parse("port:127.0.0.1:8000");
+        let other = parse("port:8000@10.0.0.5");
+
+        // Same host and proto via either spelling merges.
+        let deduped = Resource::dedupe(vec![local_a.clone(), local_b]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].host.as_deref(), Some("127.0.0.1"));
+
+        // Distinct hosts stay separate claims in both orders.
+        for resources in [
+            vec![local_a.clone(), other.clone()],
+            vec![other.clone(), local_a.clone()],
+        ] {
+            let deduped = Resource::dedupe(resources);
+            assert_eq!(deduped.len(), 2);
+            let hosts: Vec<&str> = deduped.iter().map(|r| r.host.as_deref().unwrap()).collect();
+            assert!(hosts.contains(&"127.0.0.1"));
+            assert!(hosts.contains(&"10.0.0.5"));
+        }
+
+        // Distinct protocols stay separate claims.
+        let deduped = Resource::dedupe(vec![parse("port:8000/tcp"), parse("port:8000/udp")]);
+        assert_eq!(deduped.len(), 2);
+
+        // A wildcard host is a distinct claim from a specific host.
+        let deduped = Resource::dedupe(vec![parse("port:8000"), local_a]);
+        assert_eq!(deduped.len(), 2);
+    }
+
+    #[test]
+    fn dedupe_keeps_distinct_kinds_and_keys_separate() {
+        let deduped = Resource::dedupe(vec![
+            parse("path:/repo"),
+            parse("refs:/repo"),
+            parse("path:/repo/a"),
+            parse("path:/repo/b"),
+        ]);
+        assert_eq!(deduped.len(), 4);
     }
 
     #[test]

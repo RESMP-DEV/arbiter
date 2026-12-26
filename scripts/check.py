@@ -11,6 +11,7 @@ import json
 import platform
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,12 +32,57 @@ CHECKS: dict[str, list[tuple[str, list[str]]]] = {
             [sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-v"],
         ),
     ],
+    "oracle": [
+        ("oracle-tests", ["cargo", "test", "--test", "oracle_arbiter"]),
+        (
+            "doctor",
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--",
+                "--state-dir",
+                "build/reports/oracle/state",
+                "--config",
+                "build/reports/oracle/config.toml",
+                "--json",
+                "doctor",
+            ],
+        ),
+        (
+            "scan",
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--",
+                "--state-dir",
+                "build/reports/oracle/state",
+                "--config",
+                "build/reports/oracle/config.toml",
+                "--json",
+                "scan",
+                "--root",
+                "@SCAN_ROOT@",
+                "--no-dirty",
+                "--check",
+            ],
+        ),
+    ],
 }
 
 SCOPE = (
     "Proves formatting, lint, and the Rust/Python test suites on this host. "
     "Does not prove live launchd restart behavior, cross-host coordination, "
     "or enforcement against agents that bypass Arbiter entry points."
+)
+
+ORACLE_SCOPE = (
+    "Proves the ARB-ORACLE-01 through ARB-ORACLE-10 behavioral contract through "
+    "the built CLI, direct SQLite corruption probes, an isolated doctor check, "
+    "and an isolated clean scan. Does not prove live launchd restart behavior, "
+    "cross-host coordination, or enforcement against agents that bypass "
+    "Arbiter entry points."
 )
 
 
@@ -91,13 +137,24 @@ def build_receipt(
         "source_revision": revision,
         "dirty": dirty,
         "mode": mode,
-        "scope": SCOPE,
+        "scope": ORACLE_SCOPE if mode == "oracle" else SCOPE,
         "checks": checks,
         "passed": bool(checks) and all(check["exit_code"] == 0 for check in checks),
     }
     if note:
         receipt["note"] = note
     return receipt
+
+
+def commands_for(mode: str, scan_root: Path | None) -> list[tuple[str, list[str]]]:
+    """Expand per-run placeholders such as the isolated scan fixture root."""
+    return [
+        (
+            name,
+            [str(scan_root) if arg == "@SCAN_ROOT@" else arg for arg in command],
+        )
+        for name, command in CHECKS[mode]
+    ]
 
 
 def main() -> int:
@@ -111,12 +168,23 @@ def main() -> int:
     report_dir = root / "build/reports" / args.mode
     receipt_path = report_dir / "receipt.json"
     report_dir.mkdir(parents=True, exist_ok=True)
-    # An interrupted run must not leave a stale PASS behind.
+    # Invalidate the previous receipt before any setup so an interrupted or
+    # failed setup cannot leave a stale PASS behind.
     receipt_path.unlink(missing_ok=True)
 
     checks: list[dict[str, object]] = []
+    scan_dir: tempfile.TemporaryDirectory | None = None
     try:
-        for name, command in CHECKS[args.mode]:
+        scan_root: Path | None = None
+        if args.mode == "oracle":
+            (report_dir / "state").mkdir(parents=True, exist_ok=True)
+            (report_dir / "config.toml").write_text("")
+            # Keep the scan fixture outside every checkout: gitguard resolves
+            # the enclosing repository from an in-checkout directory, which
+            # would make the scan depend on ambient worktree sessions.
+            scan_dir = tempfile.TemporaryDirectory(prefix="arbiter-oracle-scan-")
+            scan_root = Path(scan_dir.name)
+        for name, command in commands_for(args.mode, scan_root):
             log_path = report_dir / f"{name}.log"
             result = run_check(name, command, log_path, root)
             checks.append(result)
@@ -130,6 +198,9 @@ def main() -> int:
         receipt = build_receipt(root, args.mode, checks, note=f"startup failure: {error}")
         receipt["passed"] = False
         print(f"startup failure: {error}", file=sys.stderr)
+    finally:
+        if scan_dir is not None:
+            scan_dir.cleanup()
 
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     if args.json:
