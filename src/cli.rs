@@ -841,6 +841,30 @@ fn parse_class(raw: Option<&str>) -> Result<LeaseClass> {
 }
 
 pub fn auto_claims(config: &Config, cwd: &Path, read_only: bool) -> Result<Vec<Resource>> {
+    auto_claims_with_policy(config, cwd, read_only, false)
+}
+
+/// Whether a configured auto claim is downgraded to Shared in read-only mode.
+///
+/// Plain `run --auto` shares every Path and Refs claim. Scoped mode
+/// (`--scoped-path`) shares only the worktree claim: a non-worktree `path:`,
+/// `cache:`, or `refs:` entry keeps its configured mode so a second scoped
+/// worker cannot hold it concurrently. The no-git fallback is handled by the
+/// caller and stays shared because that cwd claim is the worktree.
+fn shares_auto_claim(resource: &Resource, scoped: bool) -> bool {
+    match resource.kind {
+        Kind::Path => !scoped || resource.is_worktree(),
+        Kind::Refs => !scoped,
+        _ => false,
+    }
+}
+
+fn auto_claims_with_policy(
+    config: &Config,
+    cwd: &Path,
+    read_only: bool,
+    scoped: bool,
+) -> Result<Vec<Resource>> {
     let Some(git) = gitguard::real_git(config).ok() else {
         return Ok(vec![path_resource(config, cwd, read_only)?]);
     };
@@ -870,11 +894,8 @@ pub fn auto_claims(config: &Config, cwd: &Path, read_only: bool) -> Result<Vec<R
                     object.insert("head".into(), serde_json::Value::String(head.clone()));
                 }
             }
-            if read_only {
-                resource.mode = Mode::Shared;
-            }
         }
-        if resource.kind == Kind::Refs && read_only {
+        if read_only && shares_auto_claim(&resource, scoped) {
             resource.mode = Mode::Shared;
         }
         resources.push(resource);
@@ -898,9 +919,11 @@ fn checked_event_limit(limit: usize) -> Result<usize> {
 }
 
 fn resolve_scoped_path(spec: &str, config: &Config, cwd: &Path) -> Result<Resource> {
-    let spec = spec.trim();
-    reject_scoped_path_modifiers(spec)?;
-    reject_scoped_path_prefixes(spec)?;
+    // Validate the trimmed form so `"report:ro "` cannot smuggle a modifier,
+    // but parse the original spec: trimming would silently re-point the lease
+    // at a different path than the caller named.
+    reject_scoped_path_modifiers(spec.trim())?;
+    reject_scoped_path_prefixes(spec.trim())?;
     let mut resource = Resource::parse(&format!("path:{spec}"), config, cwd)?;
     resource.mode = Mode::Exclusive;
     resource.exact = false;
@@ -938,38 +961,55 @@ fn scoped_path_auto_claims(
         .iter()
         .map(|spec| resolve_scoped_path(spec, config, cwd))
         .collect::<Result<Vec<_>>>()?;
-    let shared_auto = auto_claims(config, cwd, true)?;
+    let mut auto = auto_claims_with_policy(config, cwd, true, true)?;
 
-    let worktree_roots = shared_auto
+    let worktree_roots = auto
         .iter()
         .filter(|resource| resource.kind == Kind::Path && resource.is_worktree())
-        .map(|resource| resource.key.as_str())
+        .map(|resource| resource.key.clone())
         .collect::<Vec<_>>();
+
+    // The no-git fallback has no `worktree` metadata, but that single cwd
+    // claim is the worktree; treat it as the root so a scoped path covering it
+    // still upgrades it instead of dropping worktree coverage.
+    let fallback_root = auto
+        .iter()
+        .filter(|resource| resource.kind == Kind::Path)
+        .map(|resource| resource.key.clone())
+        .next()
+        .filter(|_| worktree_roots.is_empty());
+
     let root_keys = if worktree_roots.is_empty() {
-        shared_auto
-            .iter()
-            .filter(|resource| resource.kind == Kind::Path)
-            .map(|resource| resource.key.as_str())
-            .collect::<Vec<_>>()
+        fallback_root.into_iter().collect::<Vec<_>>()
     } else {
         worktree_roots
     };
 
-    if scoped.iter().any(|resource| {
+    let scoped_covers_root = scoped.iter().any(|resource| {
         root_keys
             .iter()
             .any(|root| Path::new(root).starts_with(Path::new(&resource.key)))
-    }) {
-        return auto_claims(config, cwd, false);
+    });
+
+    if scoped_covers_root {
+        // Upgrade only the worktree claim to Exclusive; the separately named
+        // scoped claims must survive the upgrade.
+        for resource in auto.iter_mut() {
+            if resource.kind == Kind::Path && root_keys.contains(&resource.key) {
+                resource.mode = Mode::Exclusive;
+            }
+        }
     }
 
     let mut resources = Vec::new();
-    for resource in shared_auto {
+    for resource in auto {
+        let is_root = resource.kind == Kind::Path && root_keys.contains(&resource.key);
         let conflicts_with_scoped = resource.kind == Kind::Path
-            && !resource.exact
+            && !is_root
+            && resource.mode == Mode::Shared
             && scoped.iter().any(|scoped| {
                 Path::new(&scoped.key).starts_with(Path::new(&resource.key))
-                    && scoped.key != resource.key
+                    || Path::new(&resource.key).starts_with(Path::new(&scoped.key))
             });
         if !conflicts_with_scoped {
             resources.push(resource);
@@ -1197,5 +1237,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scoped_mode_shares_only_the_worktree_claim() {
+        let config = Config::default();
+        let worktree = Resource::parse("worktree:/repo", &config, Path::new("/tmp")).unwrap();
+        assert!(worktree.is_worktree());
+        assert!(shares_auto_claim(&worktree, true));
+        assert!(shares_auto_claim(&worktree, false));
+
+        let plain = Resource::parse("path:/repo/assets", &config, Path::new("/tmp")).unwrap();
+        assert!(!shares_auto_claim(&plain, true));
+        assert!(shares_auto_claim(&plain, false));
+
+        let refs = Resource::parse("refs:/repo/.git", &config, Path::new("/tmp")).unwrap();
+        assert!(!shares_auto_claim(&refs, true));
+        assert!(shares_auto_claim(&refs, false));
+    }
+
+    #[test]
+    fn scoped_path_keeps_disjoint_auto_claims() {
+        let config = Config::default();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let resources = scoped_path_auto_claims(&config, &cwd, &["/opt/arbiter-scoped".into()])
+            .expect("scoped claims resolve outside a git worktree");
+
+        assert_eq!(resources.len(), 2, "fallback cwd claim and scoped claim");
+        let fallback = resources
+            .iter()
+            .find(|resource| resource.key == cwd.to_string_lossy())
+            .expect("no-git fallback cwd claim is retained");
+        assert_eq!(fallback.mode, Mode::Shared);
+        let scoped = resources
+            .iter()
+            .find(|resource| resource.key.contains("arbiter-scoped"))
+            .expect("scoped claim is retained");
+        assert_eq!(scoped.mode, Mode::Exclusive);
+    }
+
+    #[test]
+    fn scoped_path_covering_worktree_upgrades_without_dropping_scoped() {
+        let config = Config::default();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let resources = scoped_path_auto_claims(
+            &config,
+            &cwd,
+            &[".".into(), "/opt/arbiter-scoped-two".into()],
+        )
+        .expect("scoped claims resolve outside a git worktree");
+
+        assert_eq!(
+            resources.len(),
+            3,
+            "upgraded root plus both scoped claims must survive"
+        );
+        for resource in &resources {
+            assert_eq!(resource.mode, Mode::Exclusive);
+        }
+    }
+
+    #[test]
+    fn scoped_path_preserves_leading_and_trailing_whitespace() {
+        let config = Config::default();
+        let cwd = Path::new("/tmp");
+        let resource = resolve_scoped_path(" report.txt ", &config, cwd)
+            .expect("a padded plain path is a valid scoped path");
+        assert_eq!(
+            resource.path().unwrap().file_name(),
+            Some(std::ffi::OsStr::new(" report.txt")),
+            "the leading-space file name must stay inside the lease"
+        );
+
+        for spec in [" report.txt:ro ", " report.txt:ro"] {
+            match resolve_scoped_path(spec, &config, cwd) {
+                Err(Error::Usage(_)) => {}
+                other => panic!("expected Usage for {spec:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_path_drops_overlapping_shared_exact_auto_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(
+            cwd.join(".arbiter.toml"),
+            "[auto]\nclaims = [\"worktree:{worktree}\", \"path:{worktree}/assets:exact:shared\"]\n",
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(cwd)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = Config::default();
+        let resources = scoped_path_auto_claims(&config, cwd, &["assets/logo.png".into()])
+            .expect("scoped claims resolve in a git worktree");
+
+        let assets_key = cwd.join("assets").to_string_lossy().to_string();
+        assert!(
+            !resources.iter().any(|resource| resource.key == assets_key),
+            "an overlapping shared exact auto claim must not be retained alongside the scoped claim"
+        );
+        let scoped = resources
+            .iter()
+            .find(|resource| resource.key.ends_with("assets/logo.png"))
+            .expect("the scoped claim is retained");
+        assert_eq!(scoped.mode, Mode::Exclusive);
     }
 }

@@ -11,6 +11,7 @@ import json
 import platform
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,7 +63,7 @@ CHECKS: dict[str, list[tuple[str, list[str]]]] = {
                 "--json",
                 "scan",
                 "--root",
-                "build/reports/oracle/scan-root",
+                "@SCAN_ROOT@",
                 "--no-dirty",
                 "--check",
             ],
@@ -145,6 +146,17 @@ def build_receipt(
     return receipt
 
 
+def commands_for(mode: str, scan_root: Path | None) -> list[tuple[str, list[str]]]:
+    """Expand per-run placeholders such as the isolated scan fixture root."""
+    return [
+        (
+            name,
+            [str(scan_root) if arg == "@SCAN_ROOT@" else arg for arg in command],
+        )
+        for name, command in CHECKS[mode]
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=sorted(CHECKS), default="local")
@@ -156,16 +168,23 @@ def main() -> int:
     report_dir = root / "build/reports" / args.mode
     receipt_path = report_dir / "receipt.json"
     report_dir.mkdir(parents=True, exist_ok=True)
-    if args.mode == "oracle":
-        (report_dir / "state").mkdir(parents=True, exist_ok=True)
-        (report_dir / "scan-root").mkdir(parents=True, exist_ok=True)
-        (report_dir / "config.toml").write_text("")
-    # An interrupted run must not leave a stale PASS behind.
+    # Invalidate the previous receipt before any setup so an interrupted or
+    # failed setup cannot leave a stale PASS behind.
     receipt_path.unlink(missing_ok=True)
 
     checks: list[dict[str, object]] = []
+    scan_dir: tempfile.TemporaryDirectory | None = None
     try:
-        for name, command in CHECKS[args.mode]:
+        scan_root: Path | None = None
+        if args.mode == "oracle":
+            (report_dir / "state").mkdir(parents=True, exist_ok=True)
+            (report_dir / "config.toml").write_text("")
+            # Keep the scan fixture outside every checkout: gitguard resolves
+            # the enclosing repository from an in-checkout directory, which
+            # would make the scan depend on ambient worktree sessions.
+            scan_dir = tempfile.TemporaryDirectory(prefix="arbiter-oracle-scan-")
+            scan_root = Path(scan_dir.name)
+        for name, command in commands_for(args.mode, scan_root):
             log_path = report_dir / f"{name}.log"
             result = run_check(name, command, log_path, root)
             checks.append(result)
@@ -179,6 +198,9 @@ def main() -> int:
         receipt = build_receipt(root, args.mode, checks, note=f"startup failure: {error}")
         receipt["passed"] = False
         print(f"startup failure: {error}", file=sys.stderr)
+    finally:
+        if scan_dir is not None:
+            scan_dir.cleanup()
 
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     if args.json:

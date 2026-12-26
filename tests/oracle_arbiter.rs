@@ -17,6 +17,23 @@ struct Fixture {
     dir: TempDir,
 }
 
+fn isolate_git(command: &mut Command) -> &mut Command {
+    // The fixture repositories must be reachable regardless of the
+    // caller's ambient Git overrides: these variables redirect repository
+    // location and index state before any cwd takes effect.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -46,6 +63,7 @@ impl Fixture {
             .arg("--agent")
             .arg(agent)
             .env("ARBITER_CONFIG", self.config());
+        isolate_git(&mut command);
         command
     }
 
@@ -167,7 +185,8 @@ fn write_meta(fixture: &Fixture, lease_id: &str, raw: &str) {
 
 fn init_repo(root: &Path) {
     let git = |args: &[&str]| {
-        let status = Command::new("git")
+        let mut command = Command::new("git");
+        let status = isolate_git(&mut command)
             .args(args)
             .current_dir(root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -632,8 +651,10 @@ exit 1
         "status failed after pid_start corruption: {}",
         stderr(&output)
     );
+    // Read the database directly: a second `status` without the fake `ps`
+    // could reap the lease itself and mask a regression in expected_start.
     assert_eq!(
-        fixture.lease_count(),
+        db_lease_count(&fixture),
         0,
         "a reused PID with a stale start identity was not reaped"
     );
@@ -857,11 +878,17 @@ fn arb_oracle_08_log_limit_rejects_values_above_i64_max() {
     for limit in ["0", "1", "2", "9223372036854775807"] {
         let events = fixture.json("observer", &["log", "--limit", limit]);
         let events = events.as_array().unwrap();
+        let requested: usize = limit.parse().unwrap();
         if limit == "0" {
             assert!(events.is_empty(), "limit 0 returned events");
         } else {
             assert!(!events.is_empty(), "limit {limit} returned no events");
         }
+        assert!(
+            events.len() <= requested,
+            "limit {limit} returned {} events, above the requested limit",
+            events.len()
+        );
         assert!(
             events.len() <= 2,
             "limit {limit} returned an unbounded result: {} events",

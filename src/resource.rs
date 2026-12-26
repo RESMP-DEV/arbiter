@@ -310,12 +310,29 @@ impl Resource {
                 return false;
             }
             // `dedup_by` passes the element to drop as `a` and the element to
-            // keep as `b`, so merge into `b` to strengthen the survivor.
+            // keep as `b`, so merge into `b` to strengthen the survivor and
+            // carry over metadata (notably `worktree` identity and branch)
+            // that only the dropped entry carried.
+            if a.is_worktree() {
+                if let Some(target) = b.meta.as_object_mut() {
+                    target.insert("worktree".into(), serde_json::Value::Bool(true));
+                }
+            }
             if a.mode == Mode::Exclusive && b.mode == Mode::Shared {
                 b.mode = Mode::Exclusive;
             }
             if a.exact != b.exact {
                 b.exact = false;
+            }
+            if let Some(target) = b.meta.as_object_mut() {
+                if let Some(source) = a.meta.as_object() {
+                    for (key, value) in source {
+                        target.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+            if a.is_worktree() && b.display != a.display {
+                b.display = a.display.clone();
             }
             true
         });
@@ -577,6 +594,36 @@ mod tests {
             let deduped = Resource::dedupe(resources);
             assert_eq!(deduped.len(), 1);
             assert_eq!(deduped[0].mode, Mode::Exclusive);
+        }
+    }
+
+    #[test]
+    fn dedupe_preserves_worktree_metadata_and_branch() {
+        let worktree = {
+            let mut resource =
+                Resource::parse("worktree:/repo", &config(), Path::new("/tmp")).unwrap();
+            resource
+                .meta
+                .as_object_mut()
+                .unwrap()
+                .insert("branch".into(), serde_json::Value::String("main".into()));
+            resource
+        };
+        let plain = Resource::parse("path:/repo", &config(), Path::new("/tmp")).unwrap();
+        assert!(!plain.exact, "a plain path claim covers descendants");
+        assert!(!plain.is_worktree());
+
+        for resources in [
+            vec![worktree.clone(), plain.clone()],
+            vec![plain.clone(), worktree.clone()],
+        ] {
+            let deduped = Resource::dedupe(resources);
+            assert_eq!(deduped.len(), 1);
+            assert!(deduped[0].is_worktree());
+            assert!(!deduped[0].exact, "broad path coverage must survive");
+            assert_eq!(deduped[0].mode, Mode::Exclusive);
+            assert_eq!(deduped[0].meta["branch"], "main");
+            assert_eq!(deduped[0].display, "worktree:/repo");
         }
     }
 

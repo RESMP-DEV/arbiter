@@ -279,15 +279,37 @@ impl Store {
         let started = Instant::now();
         let deadline = started + request.wait;
         let waiter_id = if request.wait > Duration::ZERO {
-            Some(retry_busy(deadline, || self.insert_waiter(&request))?)
+            Some(retry_busy(deadline, &self.conn, || {
+                self.insert_waiter(&request)
+            })?)
         } else {
             None
         };
 
         loop {
-            let outcome = retry_busy(deadline, || self.try_claim(&request, waiter_id.as_deref()))?;
+            let outcome = retry_busy(deadline, &self.conn, || {
+                self.try_claim(&request, waiter_id.as_deref())
+            })?;
             match outcome {
                 TryClaim::Acquired(mut result) => {
+                    // A late acquisition is a timeout, not a success: the
+                    // waiter's budget is exhausted even though SQLite finally
+                    // admitted the transaction. Undo the lease so the caller
+                    // does not keep a claim it did not wait long enough for.
+                    if waiter_id.is_some() && Instant::now() >= deadline {
+                        let _ = self.release(&result.group_id, &request.agent, true, true);
+                        let _ = self.delete_waiter(waiter_id.as_deref().unwrap_or_default());
+                        return Err(Error::Timeout(format!(
+                            "timed out after {} waiting for {}: acquisition completed after the deadline",
+                            util::format_duration(request.wait),
+                            request
+                                .resources
+                                .iter()
+                                .map(|r| r.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
                     if waiter_id.is_some() {
                         result.waited = started.elapsed();
                     }
@@ -644,6 +666,18 @@ impl Store {
             if !alive {
                 continue;
             }
+            // Compare resources before parsing the class: a corrupt waiter
+            // that does not overlap this request must not abort the claim.
+            let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
+                continue;
+            };
+            if !resources.iter().any(|a| {
+                other
+                    .iter()
+                    .any(|b| a.conflicts_with(b, self.case_insensitive()))
+            }) {
+                continue;
+            }
             let other_class = LeaseClass::parse_strict(&class_raw)
                 .map_err(|err| Error::Failed(format!("waiter {id}: {err}")))?;
             let higher = other_class.rank() < class.rank();
@@ -653,24 +687,15 @@ impl Store {
             if !higher && !same_rank_earlier {
                 continue;
             }
-            let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
-                continue;
+            result = if higher {
+                WaiterPrecedence::HigherRank
+            } else if result == WaiterPrecedence::None {
+                WaiterPrecedence::SameRankEarlier
+            } else {
+                result
             };
-            if resources.iter().any(|a| {
-                other
-                    .iter()
-                    .any(|b| a.conflicts_with(b, self.case_insensitive()))
-            }) {
-                result = if higher {
-                    WaiterPrecedence::HigherRank
-                } else if result == WaiterPrecedence::None {
-                    WaiterPrecedence::SameRankEarlier
-                } else {
-                    result
-                };
-                if result == WaiterPrecedence::HigherRank {
-                    break;
-                }
+            if result == WaiterPrecedence::HigherRank {
+                break;
             }
         }
         Ok(result)
@@ -702,6 +727,18 @@ impl Store {
         let mut doomed = Vec::new();
         for row in rows {
             let (id, other_agent, resources_raw, class_raw) = row?;
+            // Only waiters that actually conflict with this demand are
+            // candidates, so compare resources before strict class parsing.
+            let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
+                continue;
+            };
+            if !resources.iter().any(|a| {
+                other
+                    .iter()
+                    .any(|b| a.conflicts_with(b, self.case_insensitive()))
+            }) {
+                continue;
+            }
             let other_class = LeaseClass::parse_strict(&class_raw)
                 .map_err(|err| Error::Failed(format!("waiter {id}: {err}")))?;
             // Only opportunistic waiters yield. Normal and resident waiters
@@ -709,16 +746,7 @@ impl Store {
             if other_class != LeaseClass::Opportunistic {
                 continue;
             }
-            let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
-                continue;
-            };
-            if resources.iter().any(|a| {
-                other
-                    .iter()
-                    .any(|b| a.conflicts_with(b, self.case_insensitive()))
-            }) {
-                doomed.push((id, other_agent));
-            }
+            doomed.push((id, other_agent));
         }
         drop(stmt);
         for (id, other_agent) in doomed {
@@ -803,8 +831,16 @@ impl Store {
                 None => false,
             };
             let dead = pid.is_some() && !holder_alive;
-            // Fail closed: a corrupt class must not downgrade resident
-            // protection through the reaper's TTL/liveness decision.
+            if dead {
+                // Holder death permits removal for every class, including a
+                // corrupt one. Reap before class parsing so a bad row cannot
+                // block progress forever; the raw value stays in the audit
+                // event.
+                expired.push((id, group_id, agent, display, true, class_raw));
+                continue;
+            }
+            // Fail closed for live holders: a corrupt class must not
+            // downgrade resident protection through the TTL decision.
             let class = LeaseClass::parse_strict(&class_raw)
                 .map_err(|err| Error::Failed(format!("lease {id}: {err}")))?;
             // A resident lease with a live bound holder is not reaped on TTL
@@ -813,8 +849,15 @@ impl Store {
             // holder, or a resident with no bound pid, still expires.
             let expired_by_ttl =
                 expires_at <= now && !(class == LeaseClass::Resident && holder_alive);
-            if dead || expired_by_ttl {
-                expired.push((id, group_id, agent, display, dead, class));
+            if expired_by_ttl {
+                expired.push((
+                    id,
+                    group_id,
+                    agent,
+                    display,
+                    false,
+                    class.as_str().to_string(),
+                ));
             }
         }
         for (id, group_id, agent, display, dead, class) in expired {
@@ -832,7 +875,7 @@ impl Store {
                 Some(&serde_json::json!({
                     "lease": id,
                     "resource": display,
-                    "class": class.as_str(),
+                    "class": class,
                 })),
             )?;
         }
@@ -1068,21 +1111,43 @@ impl Store {
         include_resident: bool,
     ) -> Result<Vec<Lease>> {
         let mut released = Vec::new();
+        let mut absent = Vec::new();
         let mut errors = Vec::new();
         for group in groups {
             match self.release(&group, agent, force, include_resident) {
                 Ok(mut leases) => released.append(&mut leases),
+                Err(Error::Failed(msg)) if msg.starts_with("no lease or group matches") => {
+                    // A concurrent sweep already released this group. Treating
+                    // it as an error would make every rerun fail forever, so a
+                    // vanished group counts as already released.
+                    absent.push(group);
+                }
                 Err(err) => errors.push(format!("{group}: {err}")),
             }
         }
-        if errors.is_empty() {
-            Ok(released)
-        } else {
+
+        if !absent.is_empty() || !errors.is_empty() {
+            // Partial sweeps keep the released leases and record the remainder
+            // as a durable warning instead of reporting a total failure.
+            let _ = self.log_event(
+                "release.partial",
+                Some(agent),
+                None,
+                None,
+                Some(serde_json::json!({
+                    "absent_groups": absent,
+                    "errors": errors,
+                })),
+            );
+        }
+        if released.is_empty() && !errors.is_empty() {
             Err(Error::Failed(format!(
                 "release failed for {} group(s): {}",
                 errors.len(),
                 errors.join("; ")
             )))
+        } else {
+            Ok(released)
         }
     }
 
@@ -1173,10 +1238,6 @@ impl Store {
         })?;
         for row in rows {
             let (resources_raw, pid, pid_start, class_raw) = row?;
-            let class = LeaseClass::parse_strict(&class_raw)?;
-            if class == LeaseClass::Opportunistic {
-                continue;
-            }
             let alive = match pid {
                 Some(pid) => process::is_alive(pid, pid_start.as_deref()),
                 None => true,
@@ -1187,11 +1248,18 @@ impl Store {
             let Ok(other) = serde_json::from_str::<Vec<Resource>>(&resources_raw) else {
                 continue;
             };
-            if resources.iter().any(|a| {
+            let overlaps = resources.iter().any(|a| {
                 other
                     .iter()
                     .any(|b| a.conflicts_with(b, self.case_insensitive()))
-            }) {
+            });
+            if !overlaps {
+                continue;
+            }
+            // Only a relevant (alive, conflicting) waiter needs strict class
+            // validation; unrelated corrupt rows must not block renewal.
+            let class = LeaseClass::parse_strict(&class_raw)?;
+            if class != LeaseClass::Opportunistic {
                 return Ok(true);
             }
         }
@@ -1541,23 +1609,55 @@ fn is_busy_or_locked(err: &Error) -> bool {
 }
 
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Run a claim-path database operation until it succeeds or the caller's
-/// wait budget expires. Only SQLite BUSY/LOCKED errors are retried.
-fn retry_busy<T>(deadline: Instant, mut op: impl FnMut() -> Result<T>) -> Result<T> {
-    loop {
+/// wait budget expires. Only SQLite BUSY/LOCKED errors are retried. Each
+/// attempt's SQLite busy timeout is clamped to the remaining budget, so a
+/// retry cannot block past the deadline and then report a late success.
+fn retry_busy<T>(
+    deadline: Instant,
+    conn: &Connection,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut first_attempt = true;
+    let result = loop {
+        // The first attempt always runs: a zero-wait caller must still try
+        // once. Later attempts must have budget left before they start.
+        if !first_attempt {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(Error::Timeout(
+                    "wait budget exhausted before the retry could start".into(),
+                ));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            // SQLite's busy timeout is an i32 millisecond count; clamp both
+            // the remaining budget and the scalar conversion.
+            let bounded = remaining.min(Duration::from_millis(i32::MAX as u64));
+            if let Err(err) = conn.busy_timeout(bounded) {
+                break Err(Error::Db(err));
+            }
+        }
+        first_attempt = false;
         match op() {
-            Ok(value) => return Ok(value),
+            Ok(value) => break Ok(value),
             Err(err) if is_busy_or_locked(&err) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(err);
+                    break Err(err);
                 }
                 thread::sleep(BUSY_RETRY_INTERVAL.min(remaining));
             }
-            Err(err) => return Err(err),
+            Err(err) => break Err(err),
         }
-    }
+    };
+    // Restore the connection default so later non-claim operations keep
+    // their own busy budget instead of inheriting the waiter's remainder.
+    let _ = conn.busy_timeout(BUSY_TIMEOUT);
+    result
 }
 
 fn now() -> f64 {
@@ -1774,6 +1874,49 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        // Listing still fails closed, but a claim whose resources do not
+        // overlap the corrupt waiter must not be bricked by that row.
+        let request = ClaimRequest {
+            agent: "agent:claimer".into(),
+            resources: vec![Resource {
+                kind: Kind::Name,
+                key: "k".into(),
+                display: "name:k".into(),
+                mode: Mode::Exclusive,
+                exact: false,
+                host: None,
+                proto: None,
+                meta: serde_json::json!({}),
+            }],
+            class: LeaseClass::Normal,
+            ttl: Duration::from_secs(60),
+            wait: Duration::ZERO,
+            reason: "test".into(),
+            pid: None,
+            agent_pid: None,
+            command: None,
+        };
+        assert!(
+            store.claim(request).is_ok(),
+            "a non-conflicting corrupt waiter must not block the claim"
+        );
+    }
+
+    #[test]
+    fn corrupt_conflicting_waiter_still_fails_the_claim() {
+        let store = corrupt_class_store();
+        store
+            .conn
+            .execute(
+                "INSERT INTO waiters (id, agent, resources, host_name, pid, pid_start, requested_at, expires_at, class)
+                 VALUES ('waiter-bad', 'agent:a', ?2, ?1, NULL, NULL, 1.0, 9999999999.0, 'bogus')",
+                params![
+                    &store.host,
+                    r#"[{"kind":"name","key":"k","display":"name:k","mode":"exclusive","exact":false,"host":null,"proto":null,"meta":null}]"#
+                ],
+            )
+            .unwrap();
+
         let request = ClaimRequest {
             agent: "agent:claimer".into(),
             resources: vec![Resource {
@@ -1799,6 +1942,35 @@ mod tests {
             err.to_string().contains("corrupt lease class"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn reap_removes_a_dead_holder_even_with_a_corrupt_class() {
+        let store = corrupt_class_store();
+        store
+            .conn
+            .execute(
+                "INSERT INTO leases (id, group_id, agent, kind, key, display, mode, exact, host, proto, meta, pid, pid_start, host_name, created_at, heartbeat_at, expires_at, class)
+                 VALUES ('lease-dead', 'group-dead', 'agent:a', 'name', 'dead', 'name:dead', 'exclusive', 0, NULL, NULL, '{}', ?2, 'not-the-live-start', ?1, 1.0, 1.0, 9999999999.0, 'bogus')",
+                params![&store.host, std::process::id()],
+            )
+            .unwrap();
+
+        let leases = store.active().unwrap();
+        assert!(
+            leases.is_empty(),
+            "a dead holder with a corrupt class was not reaped: {leases:?}"
+        );
+        let kind: String = store
+            .conn
+            .query_row(
+                // reap logs the group id in the lease_id column.
+                "SELECT kind FROM events WHERE lease_id = 'group-dead' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "lease.reaped_dead");
     }
 
     #[test]
@@ -1894,7 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn release_mine_surfaces_group_errors() {
+    fn release_mine_reports_partial_release_without_losing_progress() {
         let store = test_store();
         insert_lease(&store, "lease-1", "group-1", "agent:a", "normal", "{}");
         insert_lease(&store, "lease-2", "group-2", "agent:a", "normal", "{}");
@@ -1907,16 +2079,39 @@ mod tests {
             )
             .unwrap();
 
-        let err = store.release_mine("agent:a", false).unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("group-1"), "unexpected error: {message}");
+        let released = store.release_mine("agent:a", false).unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, "lease-2");
         assert!(
-            message.contains("delete blocked"),
-            "unexpected error: {message}"
+            store
+                .conn
+                .query_row(
+                    "SELECT 1 FROM events WHERE kind = 'release.partial' AND detail LIKE '%group-1%' LIMIT 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .is_ok(),
+            "a partial sweep left no warning event"
         );
         // The sibling group still releases; only the failing group remains.
         assert_eq!(lease_count(&store), 1);
         assert_eq!(store.active().unwrap()[0].id, "lease-1");
+    }
+
+    #[test]
+    fn release_groups_treats_an_absent_group_as_already_released() {
+        let store = test_store();
+        insert_lease(&store, "lease-1", "group-1", "agent:a", "normal", "{}");
+
+        let mut groups = std::collections::BTreeSet::new();
+        groups.insert("group-1".to_string());
+        groups.insert("group-gone".to_string());
+        let released = store
+            .release_groups(groups, "operator", true, true)
+            .unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, "lease-1");
+        assert_eq!(lease_count(&store), 0);
     }
 
     #[test]
@@ -1937,7 +2132,7 @@ mod tests {
     }
 
     #[test]
-    fn release_all_force_surfaces_group_errors() {
+    fn release_all_force_reports_partial_release_without_losing_progress() {
         let store = test_store();
         insert_lease(&store, "lease-1", "group-1", "agent:a", "normal", "{}");
         insert_lease(&store, "lease-2", "group-2", "agent:b", "normal", "{}");
@@ -1950,12 +2145,19 @@ mod tests {
             )
             .unwrap();
 
-        let err = store.release_all_force("operator", false).unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("group-2"), "unexpected error: {message}");
+        let released = store.release_all_force("operator", false).unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, "lease-1");
         assert!(
-            message.contains("delete blocked"),
-            "unexpected error: {message}"
+            store
+                .conn
+                .query_row(
+                    "SELECT 1 FROM events WHERE kind = 'release.partial' AND detail LIKE '%group-2%' LIMIT 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .is_ok(),
+            "a partial sweep left no warning event"
         );
         // The other group still releases; only the failing group remains.
         assert_eq!(lease_count(&store), 1);
@@ -1982,9 +2184,10 @@ mod tests {
         assert!(is_busy_or_locked(&locked_error()));
         assert!(!is_busy_or_locked(&Error::Usage("not transient".into())));
 
+        let conn = Connection::open_in_memory().unwrap();
         let deadline = Instant::now() + Duration::from_millis(200);
         let mut attempts = 0;
-        let value = retry_busy(deadline, || {
+        let value = retry_busy(deadline, &conn, || {
             attempts += 1;
             if attempts < 3 {
                 Err(busy_error())
@@ -1997,7 +2200,7 @@ mod tests {
         assert_eq!(attempts, 3);
 
         let mut attempts = 0;
-        let err = retry_busy(deadline, || -> Result<()> {
+        let err = retry_busy(deadline, &conn, || -> Result<()> {
             attempts += 1;
             Err(Error::Usage("not transient".into()))
         })
@@ -2008,7 +2211,7 @@ mod tests {
         // Past the deadline, a BUSY error returns immediately without hanging.
         let started = Instant::now();
         let mut attempts = 0;
-        let err = retry_busy(started, || -> Result<()> {
+        let err = retry_busy(started, &conn, || -> Result<()> {
             attempts += 1;
             Err(busy_error())
         })
