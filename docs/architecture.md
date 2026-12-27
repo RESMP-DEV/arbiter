@@ -226,6 +226,41 @@ without `--force`. The rule from `docs/integrations.md` still holds: `--force`
 is the deliberate escape hatch for a deploy window where the idle gate never
 opens, not a substitute for the graceful path.
 
+### 2026-12-26: network/port collision hardening, service-port auto-watch, and coverage expansion
+
+Hardened port and service collision detection and expanded unit and behavioral
+oracle coverage across the codebase:
+
+- **Service-port auto-watch (`src/scan.rs`):** `arbiter scan` now unions all
+  ports configured under `[services.*].port` into the watched port set alongside
+  `[scan].known_ports` and repo `[resources].ports`, so services like
+  `com.kearm.tetra-vllm-tunnel` (`18317`) are monitored even if omitted from
+  `known_ports`. `examples/this-machine.toml` now includes `18317` and the
+  `com.kearm.tetra-vllm-tunnel` service entry.
+- **IPv4/IPv6/wildcard normalization (`src/resource.rs`, `src/scan.rs`, `src/process.rs`, `src/service.rs`):**
+  Canonicalized unspecified IPv4/IPv6 (`0.0.0.0`, `::`, `0:0:0:0:0:0:0:0`, `[::]`)
+  to wildcard `"*"`, unified loopback equivalence in scan overlap checks,
+  bracketed IPv6 `Host` headers in `http_get`, and rejected Prometheus metrics
+  with missing numeric values instead of treating them as idle.
+- **Git global-option scoping (`src/gitguard.rs`):** Scoped global options
+  (`-C`, `--git-dir`, `-c`) before subcommand classification and worktree
+  remove-target detection so global option values cannot misclassify commands.
+- **Network and fast-burst behavioral oracles (`tests/oracle_arbiter.rs`):**
+  Added `arb_oracle_11` through `arb_oracle_15` covering wildcard vs loopback
+  port exclusivity, live loopback listener scanning, health-only tunnel service
+  restarts (no `idle_url`), HTTP 500 / malformed JSON / busy JSON idle gates,
+  and 16-worker concurrent contention + `1s` short-TTL reclaim bursts.
+- **Unit test expansion:** Added 119 unit tests across `scan.rs`, `identity.rs`,
+  `util.rs`, `error.rs`, `config.rs`, `resource.rs`, `process.rs`, `service.rs`,
+  `supervisor.rs`, and `gitguard.rs` (59 -> 178 unit tests; 117 -> 241 total
+  Rust tests; `cargo llvm-cov` line coverage rose from 77.06% to ~89.2%).
+
+**Non-claims.** Network oracles bind loopback `127.0.0.1:0` with fake
+`ARBITER_LAUNCHCTL_BIN` / `ARBITER_PS` fixtures and do not touch live launchd
+services or the remote Tetra host. Arbiter remains machine-local and daemonless;
+cross-host Tetra coordination still relies on `tetra-guard` on Tetra plus local
+`device:` and tunnel-service leases on the M4.
+
 ## Next gates
 
 - Install the release binary and host config; run `arbiter scan` against the real worktrees and services for one week.

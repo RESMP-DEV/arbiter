@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -8,7 +10,7 @@ use crate::config::{Config, RepoConfig};
 use crate::error::Result;
 use crate::gitguard::{self};
 use crate::identity;
-use crate::process::{self, ProcInfo};
+use crate::process::{self, Listener, ProcInfo};
 use crate::resource::{Kind, Mode};
 use crate::store::{Lease, Store};
 use crate::util;
@@ -248,16 +250,17 @@ pub fn scan(store: &Store, options: &ScanOptions) -> Result<ScanReport> {
 
     add_worktree_findings(&worktrees, &mut findings);
 
-    let known_ports: BTreeSet<u16> = config
-        .scan
-        .known_ports
-        .iter()
-        .copied()
-        .chain(repo_ports.iter().copied())
-        .chain(config.services.values().filter_map(|s| s.port))
-        .collect();
+    let known_ports = known_port_set(config, &repo_ports);
 
-    let ports = collect_ports(&leases, &table, &known_ports, &repo_ports, &mut findings);
+    let listeners = process::listeners();
+    let ports = collect_ports(
+        &listeners,
+        &leases,
+        &table,
+        &known_ports,
+        &repo_ports,
+        &mut findings,
+    );
 
     let mut services = Vec::new();
     let mut service_labels: BTreeSet<String> = config.services.keys().cloned().collect();
@@ -293,37 +296,8 @@ pub fn scan(store: &Store, options: &ScanOptions) -> Result<ScanReport> {
         });
     }
 
-    let mut locks = Vec::new();
-    for wt in &worktrees {
-        for lock in lock_files(&wt.git_dir, &wt.common_dir) {
-            let age_secs = lock
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|m| m.elapsed().ok())
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            let stale = age_secs >= config.scan.stale_lock_after.as_secs_f64();
-            let git_process = git_process_in(&wt.path, &wt.common_dir, &table);
-            if stale && !git_process {
-                findings.push(Finding {
-                    severity: Severity::Warn,
-                    code: "stale_git_lock".into(),
-                    message: format!(
-                        "{} has a stale git lock; no git process is active in this worktree",
-                        lock.display()
-                    ),
-                    detail: Some(format!("age {}", util::format_age(age_secs))),
-                });
-            }
-            locks.push(LockReport {
-                path: lock,
-                age_secs,
-                stale,
-                git_process,
-            });
-        }
-    }
+    let (locks, lock_findings) = inspect_locks(&worktrees, config.scan.stale_lock_after, &table);
+    findings.extend(lock_findings);
 
     for lease in &leases {
         if lease.kind == Kind::Port && lease.created_at + 60.0 < util::now() {
@@ -394,51 +368,73 @@ fn worktree_list(git: &Path, repo: &Path) -> Vec<RawWorktree> {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&output.stdout);
+    parse_worktree_list(&text)
+        .into_iter()
+        .map(|entry| {
+            let path =
+                util::canonicalize_lenient(&entry.path).unwrap_or_else(|_| entry.path.clone());
+            let git_dir = git_dir(git, &path).unwrap_or_else(|| PathBuf::from(".git"));
+            let common_dir = common_dir_from_gitdir(&git_dir);
+            RawWorktree {
+                path,
+                branch: entry.branch,
+                head: entry.head,
+                git_dir,
+                common_dir,
+                prunable: entry.prunable,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WorktreeEntry {
+    path: PathBuf,
+    branch: String,
+    head: Option<String>,
+    prunable: Option<String>,
+}
+
+fn parse_worktree_list(text: &str) -> Vec<WorktreeEntry> {
     let mut out = Vec::new();
-    let mut current: Option<RawWorktree> = None;
+    let mut current: Option<WorktreeEntry> = None;
     for line in text.lines() {
         if line.trim().is_empty() {
-            finish_worktree(&mut current, &mut out);
+            finish_entry(&mut current, &mut out);
             continue;
         }
         if let Some(path) = line.strip_prefix("worktree ") {
-            finish_worktree(&mut current, &mut out);
-            let path =
-                util::canonicalize_lenient(Path::new(path)).unwrap_or_else(|_| PathBuf::from(path));
-            let git_dir = git_dir(git, &path).unwrap_or_else(|| PathBuf::from(".git"));
-            let common_dir = common_dir_from_gitdir(&git_dir);
-            current = Some(RawWorktree {
-                path,
+            finish_entry(&mut current, &mut out);
+            current = Some(WorktreeEntry {
+                path: PathBuf::from(path),
                 branch: "HEAD".into(),
                 head: None,
-                git_dir,
-                common_dir,
                 prunable: None,
             });
         } else if let Some(head) = line.strip_prefix("HEAD ") {
-            if let Some(wt) = current.as_mut() {
-                wt.head = Some(head.to_string());
+            if let Some(entry) = current.as_mut() {
+                entry.head = Some(head.to_string());
             }
         } else if let Some(branch) = line.strip_prefix("branch ") {
-            if let Some(wt) = current.as_mut() {
-                wt.branch = branch
+            if let Some(entry) = current.as_mut() {
+                entry.branch = branch
                     .strip_prefix("refs/heads/")
                     .unwrap_or(branch)
                     .to_string();
             }
         } else if let Some(reason) = line.strip_prefix("prunable ") {
-            if let Some(wt) = current.as_mut() {
-                wt.prunable = Some(reason.to_string());
+            if let Some(entry) = current.as_mut() {
+                entry.prunable = Some(reason.to_string());
             }
         }
     }
-    finish_worktree(&mut current, &mut out);
+    finish_entry(&mut current, &mut out);
     out
 }
 
-fn finish_worktree(current: &mut Option<RawWorktree>, out: &mut Vec<RawWorktree>) {
-    if let Some(wt) = current.take() {
-        out.push(wt);
+fn finish_entry(current: &mut Option<WorktreeEntry>, out: &mut Vec<WorktreeEntry>) {
+    if let Some(entry) = current.take() {
+        out.push(entry);
     }
 }
 
@@ -499,6 +495,53 @@ fn lock_files(gitdir: &Path, common_dir: &Path) -> Vec<PathBuf> {
         .into_iter()
         .filter(|path| path.exists())
         .collect()
+}
+
+fn lock_age_secs(path: &Path) -> f64 {
+    path.metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|m| m.elapsed().ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn lock_is_stale(age_secs: f64, stale_after: Duration) -> bool {
+    age_secs >= stale_after.as_secs_f64()
+}
+
+fn inspect_locks(
+    worktrees: &[WorktreeReport],
+    stale_after: Duration,
+    table: &BTreeMap<u32, ProcInfo>,
+) -> (Vec<LockReport>, Vec<Finding>) {
+    let mut locks = Vec::new();
+    let mut findings = Vec::new();
+    for wt in worktrees {
+        for lock in lock_files(&wt.git_dir, &wt.common_dir) {
+            let age_secs = lock_age_secs(&lock);
+            let stale = lock_is_stale(age_secs, stale_after);
+            let git_process = git_process_in(&wt.path, &wt.common_dir, table);
+            if stale && !git_process {
+                findings.push(Finding {
+                    severity: Severity::Warn,
+                    code: "stale_git_lock".into(),
+                    message: format!(
+                        "{} has a stale git lock; no git process is active in this worktree",
+                        lock.display()
+                    ),
+                    detail: Some(format!("age {}", util::format_age(age_secs))),
+                });
+            }
+            locks.push(LockReport {
+                path: lock,
+                age_secs,
+                stale,
+                git_process,
+            });
+        }
+    }
+    (locks, findings)
 }
 
 fn git_process_in(worktree: &Path, common: &Path, table: &BTreeMap<u32, ProcInfo>) -> bool {
@@ -592,13 +635,13 @@ fn collect_agents() -> Vec<AgentProc> {
 }
 
 fn collect_ports(
+    listeners: &[Listener],
     leases: &[Lease],
     table: &BTreeMap<u32, ProcInfo>,
     known_ports: &BTreeSet<u16>,
     repo_ports: &BTreeSet<u16>,
     findings: &mut Vec<Finding>,
 ) -> Vec<PortReport> {
-    let listeners = process::listeners();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for listener in listeners {
@@ -653,10 +696,10 @@ fn collect_ports(
         }
         out.push(PortReport {
             port: listener.port,
-            proto: listener.proto,
-            host: listener.host,
+            proto: listener.proto.clone(),
+            host: listener.host.clone(),
             pid: listener.pid,
-            command: listener.command,
+            command: listener.command.clone(),
             agent: agent.map(|(name, _)| name),
             claimed_by: claim.map(|lease| lease.agent.clone()),
             known: known || claim.is_some(),
@@ -682,8 +725,35 @@ fn agent_for_pid(pid: u32, table: &BTreeMap<u32, ProcInfo>) -> Option<(String, u
     None
 }
 
+fn known_port_set(config: &Config, repo_ports: &BTreeSet<u16>) -> BTreeSet<u16> {
+    config
+        .scan
+        .known_ports
+        .iter()
+        .copied()
+        .chain(repo_ports.iter().copied())
+        .chain(config.services.values().filter_map(|service| service.port))
+        .collect()
+}
+
+fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unbracketed = trimmed.trim_start_matches('[').trim_end_matches(']');
+    match unbracketed {
+        "" | "*" | "0.0.0.0" | "::" => "*".to_string(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(host == "localhost")
+}
+
 fn hosts_overlap(a: &str, b: &str) -> bool {
-    a == "*" || b == "*" || a == b
+    let (a, b) = (normalize_host(a), normalize_host(b));
+    a == "*" || b == "*" || a == b || (is_loopback_host(&a) && is_loopback_host(&b))
 }
 
 fn add_worktree_findings(worktrees: &[WorktreeReport], findings: &mut Vec<Finding>) {
@@ -751,18 +821,26 @@ fn add_worktree_findings(worktrees: &[WorktreeReport], findings: &mut Vec<Findin
 }
 
 pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
-    println!(
+    print!("{}", render_report(report, strict, all_ports));
+}
+
+fn render_report(report: &ScanReport, strict: bool, all_ports: bool) -> String {
+    let mut out = String::new();
+    writeln!(
+        out,
         "Arbiter scan at {} on {}",
         util::format_timestamp(report.generated_at),
         report.host
-    );
+    )
+    .unwrap();
 
-    println!("\nLEASES ({} active)", report.leases.len());
+    writeln!(out, "\nLEASES ({} active)", report.leases.len()).unwrap();
     if report.leases.is_empty() {
-        println!("  none");
+        writeln!(out, "  none").unwrap();
     }
     for lease in &report.leases {
-        println!(
+        writeln!(
+            out,
             "  {:<30} {:<9} {:<40} pid={} expires in {}  {}",
             lease.agent,
             lease.mode.as_str(),
@@ -777,10 +855,11 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-        );
+        )
+        .unwrap();
     }
 
-    println!("\nWORKTREES ({})", report.worktrees.len());
+    writeln!(out, "\nWORKTREES ({})", report.worktrees.len()).unwrap();
     for wt in &report.worktrees {
         let agents = wt
             .agents
@@ -790,7 +869,8 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
             .into_iter()
             .collect::<Vec<_>>()
             .join(", ");
-        println!(
+        writeln!(
+            out,
             "  {} [{}] dirty={} claims={} agents={}{}",
             wt.path.display(),
             wt.branch,
@@ -799,7 +879,7 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
                 .unwrap_or_else(|| "?".into()),
             wt.claimed_by(),
             if agents.is_empty() {
-                "-".into()
+                "-".to_string()
             } else {
                 agents
             },
@@ -807,7 +887,8 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
                 .as_ref()
                 .map(|reason| format!(" prunable={reason}"))
                 .unwrap_or_default()
-        );
+        )
+        .unwrap();
     }
 
     let shown: Vec<&PortReport> = report
@@ -815,9 +896,10 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
         .iter()
         .filter(|port| all_ports || port.known || port.claimed_by.is_some() || port.agent.is_some())
         .collect();
-    println!("\nPORTS ({})", shown.len());
+    writeln!(out, "\nPORTS ({})", shown.len()).unwrap();
     for port in &shown {
-        println!(
+        writeln!(
+            out,
             "  {:>5}/{} {:<14} pid={:<7} agent={:<22} claim={}",
             port.port,
             port.proto,
@@ -825,18 +907,22 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
             port.pid,
             port.agent.as_deref().unwrap_or("-"),
             port.claimed_by.as_deref().unwrap_or("-")
-        );
+        )
+        .unwrap();
     }
     if shown.len() < report.ports.len() {
-        println!(
+        writeln!(
+            out,
             "  ... {} unclaimed system listener(s) hidden; use --all-ports",
             report.ports.len() - shown.len()
-        );
+        )
+        .unwrap();
     }
 
-    println!("\nSERVICES ({})", report.services.len());
+    writeln!(out, "\nSERVICES ({})", report.services.len()).unwrap();
     for service in &report.services {
-        println!(
+        writeln!(
+            out,
             "  {:<34} pid={:<7} port={:<6} claim={}",
             service.label,
             service
@@ -848,28 +934,32 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
                 .map(|port| port.to_string())
                 .unwrap_or_else(|| "-".into()),
             service.claimed_by.as_deref().unwrap_or("-")
-        );
+        )
+        .unwrap();
     }
 
     if !report.locks.is_empty() {
-        println!("\nGIT LOCKS ({})", report.locks.len());
+        writeln!(out, "\nGIT LOCKS ({})", report.locks.len()).unwrap();
         for lock in &report.locks {
-            println!(
+            writeln!(
+                out,
                 "  {} age={} stale={} git_process={}",
                 lock.path.display(),
                 util::format_age(lock.age_secs),
                 lock.stale,
                 lock.git_process
-            );
+            )
+            .unwrap();
         }
     }
 
-    println!("\nFINDINGS ({})", report.findings.len());
+    writeln!(out, "\nFINDINGS ({})", report.findings.len()).unwrap();
     if report.findings.is_empty() {
-        println!("  none");
+        writeln!(out, "  none").unwrap();
     }
     for finding in &report.findings {
-        println!(
+        writeln!(
+            out,
             "  [{}] {:<26} {}",
             match finding.severity {
                 Severity::Error => "error",
@@ -878,9 +968,10 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
             },
             finding.code,
             finding.message
-        );
+        )
+        .unwrap();
         if let Some(detail) = &finding.detail {
-            println!("        {detail}");
+            writeln!(out, "        {detail}").unwrap();
         }
     }
 
@@ -894,8 +985,860 @@ pub fn print_report(report: &ScanReport, strict: bool, all_ports: bool) {
         .iter()
         .filter(|finding| finding.severity == Severity::Warn)
         .count();
-    println!("\nsummary: {errors} error(s), {warnings} warning(s)");
+    writeln!(out, "\nsummary: {errors} error(s), {warnings} warning(s)").unwrap();
     if strict && warnings > 0 {
-        println!("strict mode: warnings are treated as failures");
+        writeln!(out, "strict mode: warnings are treated as failures").unwrap();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServiceConfig;
+    use crate::store::LeaseClass;
+    use std::fs;
+    use std::time::SystemTime;
+
+    fn proc_info(ppid: u32, command: &str) -> ProcInfo {
+        ProcInfo {
+            ppid,
+            command: command.to_string(),
+        }
+    }
+
+    fn listener(pid: u32, command: &str, host: &str, port: u16, proto: &str) -> Listener {
+        Listener {
+            pid,
+            command: command.to_string(),
+            host: host.to_string(),
+            port,
+            proto: proto.to_string(),
+        }
+    }
+
+    fn lease(kind: Kind, key: &str, mode: Mode, exact: bool) -> Lease {
+        Lease {
+            id: "lease-1".to_string(),
+            group_id: "group-1".to_string(),
+            agent: "agent-a".to_string(),
+            kind,
+            key: key.to_string(),
+            display: format!("{kind}:{key}"),
+            mode,
+            class: LeaseClass::default(),
+            exact,
+            host: None,
+            proto: None,
+            meta: serde_json::Value::Null,
+            pid: None,
+            pid_start: None,
+            host_name: "test-host".to_string(),
+            created_at: 0.0,
+            heartbeat_at: 0.0,
+            expires_at: f64::MAX,
+        }
+    }
+
+    fn agent_proc(pid: u32, root_pid: u32, kind: &str) -> AgentProc {
+        AgentProc {
+            pid,
+            ppid: 1,
+            root_pid,
+            kind: kind.to_string(),
+            command: format!("{kind} --test"),
+            cwd: None,
+        }
+    }
+
+    fn claim_ref(agent: &str, kind: Kind, mode: Mode, holder_pid: Option<u32>) -> ClaimRef {
+        ClaimRef {
+            agent: agent.to_string(),
+            resource: "worktree:/repo".to_string(),
+            kind,
+            mode,
+            holder_pid,
+            session_pid: None,
+        }
+    }
+
+    fn worktree_report(
+        path: &Path,
+        dirty: Option<usize>,
+        claims: Vec<ClaimRef>,
+        agents: Vec<AgentProc>,
+    ) -> WorktreeReport {
+        WorktreeReport {
+            path: path.to_path_buf(),
+            branch: "main".to_string(),
+            head: None,
+            git_dir: path.join(".git"),
+            common_dir: path.join(".git"),
+            dirty,
+            claims,
+            agents,
+            prunable: None,
+        }
+    }
+
+    fn port_report(port: u16, known: bool) -> PortReport {
+        PortReport {
+            port,
+            proto: "tcp".to_string(),
+            host: "127.0.0.1".to_string(),
+            pid: 100,
+            command: "python3".to_string(),
+            agent: None,
+            claimed_by: None,
+            known,
+        }
+    }
+
+    fn render_fixture(findings: Vec<Finding>, ports: Vec<PortReport>) -> ScanReport {
+        ScanReport {
+            generated_at: 0.0,
+            host: "test-host".to_string(),
+            leases: vec![lease(Kind::Path, "/repo", Mode::Exclusive, false)],
+            waiters: Vec::new(),
+            worktrees: vec![worktree_report(
+                Path::new("/repo"),
+                Some(2),
+                Vec::new(),
+                vec![agent_proc(100, 100, "codex")],
+            )],
+            ports,
+            services: vec![ServiceReport {
+                label: "com.kearm.tetra-vllm-tunnel".to_string(),
+                launchd_label: "com.kearm.tetra-vllm-tunnel".to_string(),
+                pid: None,
+                port: Some(18317),
+                claimed_by: None,
+            }],
+            locks: Vec::new(),
+            agents: Vec::new(),
+            findings,
+        }
+    }
+
+    fn finding_codes(findings: &[Finding]) -> Vec<&str> {
+        findings
+            .iter()
+            .map(|finding| finding.code.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn parses_worktree_list_entries() {
+        let text = "worktree /repo\nHEAD 123abc\nbranch refs/heads/main\n\nworktree /repo/.worktrees/feat\nHEAD 456def\nbranch refs/heads/feat/x\ndetached\nprunable gitdir file points to non-existent location\n\n";
+        let entries = parse_worktree_list(text);
+        assert_eq!(entries.len(), 2);
+
+        assert_eq!(entries[0].path, PathBuf::from("/repo"));
+        assert_eq!(entries[0].head.as_deref(), Some("123abc"));
+        assert_eq!(entries[0].branch, "main");
+        assert_eq!(entries[0].prunable, None);
+
+        assert_eq!(entries[1].path, PathBuf::from("/repo/.worktrees/feat"));
+        assert_eq!(entries[1].head.as_deref(), Some("456def"));
+        assert_eq!(entries[1].branch, "feat/x");
+        assert_eq!(
+            entries[1].prunable.as_deref(),
+            Some("gitdir file points to non-existent location")
+        );
+    }
+
+    #[test]
+    fn parses_worktree_list_empty_and_unterminated() {
+        assert!(parse_worktree_list("").is_empty());
+        assert!(parse_worktree_list("  \n\n").is_empty());
+
+        let entries = parse_worktree_list("worktree /repo\nHEAD abc\nbranch refs/heads/x\n");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, PathBuf::from("/repo"));
+        assert_eq!(entries[0].branch, "x");
+    }
+
+    #[test]
+    fn common_dir_from_linked_worktree_gitdir() {
+        // The common dir is the shared `.git` directory itself, matching
+        // `git rev-parse --git-common-dir`, not the repository root.
+        assert_eq!(
+            common_dir_from_gitdir(Path::new("/repo/.git/worktrees/feat")),
+            PathBuf::from("/repo/.git")
+        );
+    }
+
+    #[test]
+    fn common_dir_from_main_gitdir() {
+        assert_eq!(
+            common_dir_from_gitdir(Path::new("/repo/.git")),
+            PathBuf::from("/repo/.git")
+        );
+    }
+
+    #[test]
+    fn lock_files_lists_and_dedupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitdir = dir.path().join("git");
+        let common = dir.path().join("common");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::create_dir_all(&common).unwrap();
+        fs::write(gitdir.join("index.lock"), b"").unwrap();
+        fs::write(gitdir.join("config.lock"), b"").unwrap();
+        fs::write(common.join("packed-refs.lock"), b"").unwrap();
+
+        let expected: BTreeSet<PathBuf> = [
+            gitdir.join("index.lock"),
+            gitdir.join("config.lock"),
+            common.join("packed-refs.lock"),
+        ]
+        .into_iter()
+        .collect();
+
+        let listed: BTreeSet<PathBuf> = lock_files(&gitdir, &common).into_iter().collect();
+        assert_eq!(listed, expected);
+
+        let same: BTreeSet<PathBuf> = lock_files(&gitdir, &gitdir).into_iter().collect();
+        assert_eq!(
+            same,
+            [gitdir.join("index.lock"), gitdir.join("config.lock")]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    #[test]
+    fn lock_age_distinguishes_fresh_and_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.lock");
+        fs::write(&fresh, b"").unwrap();
+
+        let stale = dir.path().join("stale.lock");
+        let file = fs::File::create(&stale).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(file);
+
+        let fresh_age = lock_age_secs(&fresh);
+        let stale_age = lock_age_secs(&stale);
+        assert!((0.0..60.0).contains(&fresh_age), "fresh age {fresh_age}");
+        assert!(stale_age >= 3599.0, "stale age {stale_age}");
+        assert!(!lock_is_stale(fresh_age, Duration::from_secs(600)));
+        assert!(lock_is_stale(stale_age, Duration::from_secs(600)));
+        assert!(lock_is_stale(600.0, Duration::from_secs(600)));
+        assert!(!lock_is_stale(599.9, Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn stale_lock_without_git_process_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitdir = dir.path().join("git");
+        fs::create_dir_all(&gitdir).unwrap();
+        let lock = gitdir.join("index.lock");
+        let file = fs::File::create(&lock).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(file);
+
+        let mut wt = worktree_report(&dir.path().join("worktree"), None, Vec::new(), Vec::new());
+        wt.git_dir = gitdir.clone();
+        wt.common_dir = dir.path().join("common");
+
+        let (locks, findings) = inspect_locks(&[wt], Duration::from_secs(600), &BTreeMap::new());
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].path, lock);
+        assert!(locks[0].stale);
+        assert!(!locks[0].git_process);
+        assert_eq!(finding_codes(&findings), vec!["stale_git_lock"]);
+        assert_eq!(findings[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn fresh_lock_is_not_reported_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitdir = dir.path().join("git");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("index.lock"), b"").unwrap();
+
+        let mut wt = worktree_report(&dir.path().join("worktree"), None, Vec::new(), Vec::new());
+        wt.git_dir = gitdir.clone();
+        wt.common_dir = dir.path().join("common");
+
+        let (locks, findings) = inspect_locks(&[wt], Duration::from_secs(600), &BTreeMap::new());
+        assert_eq!(locks.len(), 1);
+        assert!(!locks[0].stale);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn path_claim_covers_worktree_and_descendants() {
+        let config = Config::default();
+        let claim = lease(Kind::Path, "/repo", Mode::Exclusive, false);
+        let common = Path::new("/repo/.git");
+        assert!(claim_covers_worktree(
+            &claim,
+            Path::new("/repo"),
+            common,
+            &config
+        ));
+        assert!(claim_covers_worktree(
+            &claim,
+            Path::new("/repo/sub"),
+            common,
+            &config
+        ));
+        assert!(!claim_covers_worktree(
+            &claim,
+            Path::new("/other"),
+            common,
+            &config
+        ));
+    }
+
+    #[test]
+    fn exact_path_claim_covers_only_itself() {
+        let config = Config::default();
+        let claim = lease(Kind::Path, "/repo/sub", Mode::Exclusive, true);
+        let common = Path::new("/repo/.git");
+        assert!(claim_covers_worktree(
+            &claim,
+            Path::new("/repo/sub"),
+            common,
+            &config
+        ));
+        assert!(!claim_covers_worktree(
+            &claim,
+            Path::new("/repo"),
+            common,
+            &config
+        ));
+        assert!(!claim_covers_worktree(
+            &claim,
+            Path::new("/repo/sub/child"),
+            common,
+            &config
+        ));
+    }
+
+    #[test]
+    fn refs_claim_matches_common_dir_only() {
+        let config = Config::default();
+        let claim = lease(Kind::Refs, "/repo/.git", Mode::Shared, false);
+        assert!(claim_covers_worktree(
+            &claim,
+            Path::new("/repo"),
+            Path::new("/repo/.git"),
+            &config
+        ));
+        assert!(!claim_covers_worktree(
+            &claim,
+            Path::new("/repo"),
+            Path::new("/other/.git"),
+            &config
+        ));
+    }
+
+    #[test]
+    fn port_and_service_claims_do_not_cover_worktrees() {
+        let config = Config::default();
+        let port = lease(Kind::Port, "8000/tcp", Mode::Exclusive, false);
+        let service = lease(Kind::Service, "portal", Mode::Exclusive, false);
+        let common = Path::new("/repo/.git");
+        assert!(!claim_covers_worktree(
+            &port,
+            Path::new("/repo"),
+            common,
+            &config
+        ));
+        assert!(!claim_covers_worktree(
+            &service,
+            Path::new("/repo"),
+            common,
+            &config
+        ));
+    }
+
+    #[test]
+    fn hosts_overlap_wildcards() {
+        for (a, b) in [
+            ("*", "127.0.0.1"),
+            ("0.0.0.0", "10.0.0.1"),
+            ("::", "[::1]"),
+            ("[::]", "*"),
+            ("0.0.0.0", "::"),
+            ("", "localhost"),
+        ] {
+            assert!(hosts_overlap(a, b), "{a} should overlap {b}");
+            assert!(hosts_overlap(b, a), "{b} should overlap {a}");
+        }
+    }
+
+    #[test]
+    fn hosts_overlap_loopback_variants() {
+        for (a, b) in [
+            ("127.0.0.1", "[::1]"),
+            ("::1", "localhost"),
+            ("LOCALHOST", "127.0.0.1"),
+            ("127.5.5.5", "localhost"),
+            ("localhost", "[::1]"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("[::1]", "::1"),
+        ] {
+            assert!(hosts_overlap(a, b), "{a} should overlap {b}");
+            assert!(hosts_overlap(b, a), "{b} should overlap {a}");
+        }
+    }
+
+    #[test]
+    fn hosts_overlap_distinct_hosts_do_not_collide() {
+        for (a, b) in [
+            ("127.0.0.1", "10.0.0.1"),
+            ("192.168.1.5", "10.0.0.5"),
+            ("::1", "10.0.0.1"),
+            ("example.com", "example.org"),
+            ("[fe80::1]", "[fe80::2]"),
+        ] {
+            assert!(!hosts_overlap(a, b), "{a} should not overlap {b}");
+            assert!(!hosts_overlap(b, a), "{b} should not overlap {a}");
+        }
+    }
+
+    #[test]
+    fn known_ports_include_scan_repo_and_service_ports() {
+        let mut config = Config::default();
+        config.scan.known_ports = vec![7000];
+        config.services.insert(
+            "com.kearm.tetra-vllm-tunnel".to_string(),
+            ServiceConfig {
+                port: Some(18317),
+                ..ServiceConfig::default()
+            },
+        );
+        config
+            .services
+            .insert("no-port".to_string(), ServiceConfig::default());
+        let repo_ports = BTreeSet::from([8000u16]);
+
+        let known = known_port_set(&config, &repo_ports);
+
+        assert_eq!(known, BTreeSet::from([7000u16, 8000, 18317]));
+        assert!(
+            known.contains(&18317),
+            "service port must be watched without being in known_ports"
+        );
+    }
+
+    #[test]
+    fn unclaimed_repo_port_is_a_warning() {
+        let table = BTreeMap::from([(100, proc_info(1, "codex"))]);
+        let listeners = vec![listener(100, "python3", "127.0.0.1", 8000, "tcp")];
+        let known = BTreeSet::from([8000u16]);
+        let mut findings = Vec::new();
+
+        let ports = collect_ports(&listeners, &[], &table, &known, &known, &mut findings);
+
+        assert_eq!(ports.len(), 1);
+        assert!(ports[0].known);
+        assert!(ports[0].claimed_by.is_none());
+        assert_eq!(ports[0].agent.as_deref(), Some("codex:pid100"));
+        assert_eq!(finding_codes(&findings), vec!["unclaimed_listener"]);
+        assert_eq!(findings[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn unclaimed_scan_config_port_is_informational() {
+        let table = BTreeMap::from([(100, proc_info(1, "codex"))]);
+        let listeners = vec![listener(100, "python3", "127.0.0.1", 7000, "tcp")];
+        let known = BTreeSet::from([7000u16]);
+        let mut findings = Vec::new();
+
+        let ports = collect_ports(
+            &listeners,
+            &[],
+            &table,
+            &known,
+            &BTreeSet::new(),
+            &mut findings,
+        );
+
+        assert!(ports[0].known);
+        assert_eq!(finding_codes(&findings), vec!["unclaimed_listener"]);
+        assert_eq!(findings[0].severity, Severity::Info);
+    }
+
+    #[test]
+    fn unknown_unclaimed_port_is_not_flagged() {
+        let listeners = vec![listener(4242, "launchd", "0.0.0.0", 9999, "tcp")];
+        let mut findings = Vec::new();
+
+        let ports = collect_ports(
+            &listeners,
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &mut findings,
+        );
+
+        assert_eq!(ports.len(), 1);
+        assert!(!ports[0].known);
+        assert!(ports[0].agent.is_none());
+        assert!(ports[0].claimed_by.is_none());
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn claimed_port_with_matching_owner_is_quiet() {
+        let table = BTreeMap::from([(100, proc_info(1, "codex"))]);
+        let mut claim = lease(Kind::Port, "8000/tcp", Mode::Exclusive, false);
+        claim.host = Some("*".to_string());
+        claim.pid = Some(100);
+        let listeners = vec![listener(100, "python3", "127.0.0.1", 8000, "tcp")];
+        let mut findings = Vec::new();
+
+        let ports = collect_ports(
+            &listeners,
+            &[claim],
+            &table,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &mut findings,
+        );
+
+        assert_eq!(ports[0].claimed_by.as_deref(), Some("agent-a"));
+        assert!(ports[0].known);
+        assert_eq!(ports[0].agent.as_deref(), Some("codex:pid100"));
+        assert!(
+            findings.is_empty(),
+            "matching owner must not raise findings: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn claimed_port_with_foreign_owner_is_an_error() {
+        let table = BTreeMap::from([(100, proc_info(1, "codex"))]);
+        let mut claim = lease(Kind::Port, "8000/tcp", Mode::Exclusive, false);
+        claim.host = Some("*".to_string());
+        claim.pid = Some(999);
+        let listeners = vec![listener(100, "python3", "127.0.0.1", 8000, "tcp")];
+        let mut findings = Vec::new();
+
+        collect_ports(
+            &listeners,
+            &[claim],
+            &table,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &mut findings,
+        );
+
+        assert_eq!(finding_codes(&findings), vec!["port_owner_mismatch"]);
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[0].detail.as_deref(), Some("pid 100"));
+    }
+
+    #[test]
+    fn duplicate_listeners_are_deduplicated() {
+        let listeners = vec![
+            listener(100, "python3", "127.0.0.1", 8000, "tcp"),
+            listener(100, "python3", "127.0.0.1", 8000, "tcp"),
+            listener(100, "python3", "127.0.0.1", 8000, "udp"),
+        ];
+        let mut findings = Vec::new();
+
+        let ports = collect_ports(
+            &listeners,
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &mut findings,
+        );
+
+        assert_eq!(ports.len(), 2, "tcp and udp are distinct listeners");
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn claimed_port_wildcard_and_loopback_hosts_match() {
+        let table = BTreeMap::from([(100, proc_info(1, "codex"))]);
+        let mut findings = Vec::new();
+
+        let mut claim = lease(Kind::Port, "8000/tcp", Mode::Exclusive, false);
+        claim.host = Some("0.0.0.0".to_string());
+        let listeners = vec![listener(100, "python3", "127.0.0.1", 8000, "tcp")];
+        let ports = collect_ports(
+            &listeners,
+            &[claim],
+            &table,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &mut findings,
+        );
+        assert_eq!(ports[0].claimed_by.as_deref(), Some("agent-a"));
+
+        let mut claim = lease(Kind::Port, "8000/tcp", Mode::Exclusive, false);
+        claim.host = Some("localhost".to_string());
+        let listeners = vec![listener(100, "python3", "::1", 8000, "tcp")];
+        let ports = collect_ports(
+            &listeners,
+            &[claim],
+            &table,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &mut findings,
+        );
+        assert_eq!(ports[0].claimed_by.as_deref(), Some("agent-a"));
+    }
+
+    #[test]
+    fn agent_for_pid_detects_harness() {
+        let table = BTreeMap::from([(100, proc_info(1, "codex"))]);
+        assert_eq!(
+            agent_for_pid(100, &table),
+            Some(("codex:pid100".to_string(), 100))
+        );
+    }
+
+    #[test]
+    fn agent_for_pid_walks_ancestry_to_harness() {
+        let table = BTreeMap::from([
+            (100, proc_info(1, "codex")),
+            (200, proc_info(100, "python3 server.py")),
+            (300, proc_info(200, "sleep 100")),
+        ]);
+        assert_eq!(
+            agent_for_pid(200, &table),
+            Some(("codex:pid100".to_string(), 100))
+        );
+        assert_eq!(
+            agent_for_pid(300, &table),
+            Some(("codex:pid100".to_string(), 100))
+        );
+    }
+
+    #[test]
+    fn agent_for_pid_ignores_plain_process() {
+        let table = BTreeMap::from([(400, proc_info(1, "bash"))]);
+        assert_eq!(agent_for_pid(400, &table), None);
+        assert_eq!(agent_for_pid(404, &table), None);
+    }
+
+    #[test]
+    fn ancestors_walk_parent_chain_and_stop() {
+        let table = BTreeMap::from([
+            (100, proc_info(1, "codex")),
+            (200, proc_info(100, "python3 server.py")),
+            (300, proc_info(200, "sleep 100")),
+        ]);
+        assert_eq!(process::ancestors(300, &table), vec![200, 100, 1]);
+        assert_eq!(process::ancestors(100, &table), vec![1]);
+    }
+
+    #[test]
+    fn shared_worktree_sessions_collide() {
+        let wt = worktree_report(
+            Path::new("/repo"),
+            None,
+            Vec::new(),
+            vec![
+                agent_proc(100, 100, "codex"),
+                agent_proc(200, 200, "claude"),
+            ],
+        );
+        let mut findings = Vec::new();
+
+        add_worktree_findings(&[wt], &mut findings);
+
+        assert_eq!(finding_codes(&findings), vec!["shared_worktree"]);
+        assert_eq!(findings[0].severity, Severity::Error);
+        let detail = findings[0].detail.as_deref().unwrap();
+        assert!(detail.contains("codex pid 100"));
+        assert!(detail.contains("claude pid 200"));
+    }
+
+    #[test]
+    fn same_root_sessions_do_not_collide() {
+        let wt = worktree_report(
+            Path::new("/repo"),
+            None,
+            Vec::new(),
+            vec![agent_proc(100, 100, "codex"), agent_proc(101, 100, "codex")],
+        );
+        let mut findings = Vec::new();
+
+        add_worktree_findings(&[wt], &mut findings);
+
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn exclusive_claim_conflicts_with_foreign_agent() {
+        let claim = claim_ref("other-agent", Kind::Path, Mode::Exclusive, Some(500));
+        let wt = worktree_report(
+            Path::new("/repo"),
+            None,
+            vec![claim],
+            vec![agent_proc(100, 100, "codex")],
+        );
+        let mut findings = Vec::new();
+
+        add_worktree_findings(&[wt], &mut findings);
+
+        assert_eq!(finding_codes(&findings), vec!["claim_conflict_live_agent"]);
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(findings[0].message.contains("/repo"));
+        assert!(findings[0].message.contains("other-agent"));
+    }
+
+    #[test]
+    fn exclusive_claim_ignores_own_holder_and_session() {
+        let holder = claim_ref("agent-a", Kind::Path, Mode::Exclusive, Some(100));
+        let mut session = claim_ref("agent-a", Kind::Path, Mode::Exclusive, None);
+        session.session_pid = Some(100);
+        let wt = worktree_report(
+            Path::new("/repo"),
+            None,
+            vec![holder, session],
+            vec![agent_proc(100, 100, "codex")],
+        );
+        let mut findings = Vec::new();
+
+        add_worktree_findings(&[wt], &mut findings);
+
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn prunable_worktree_warns() {
+        let mut wt = worktree_report(Path::new("/repo"), None, Vec::new(), Vec::new());
+        wt.prunable = Some("gitdir file points to non-existent location".to_string());
+        let mut findings = Vec::new();
+
+        add_worktree_findings(&[wt], &mut findings);
+
+        assert_eq!(finding_codes(&findings), vec!["prunable_worktree"]);
+        assert_eq!(findings[0].severity, Severity::Warn);
+        assert!(findings[0].message.contains("prunable"));
+    }
+
+    #[test]
+    fn orphan_dirty_worktree_is_informational() {
+        let wt = worktree_report(Path::new("/repo"), Some(3), Vec::new(), Vec::new());
+        let mut findings = Vec::new();
+
+        add_worktree_findings(&[wt], &mut findings);
+
+        assert_eq!(finding_codes(&findings), vec!["orphan_dirty_worktree"]);
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(findings[0].message.contains("3 uncommitted path(s)"));
+    }
+
+    #[test]
+    fn claimed_dirty_worktree_is_quiet() {
+        let claim = claim_ref("agent-a", Kind::Path, Mode::Exclusive, Some(100));
+        let wt = worktree_report(Path::new("/repo"), Some(3), vec![claim], Vec::new());
+        let mut findings = Vec::new();
+
+        add_worktree_findings(&[wt], &mut findings);
+
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn render_report_lists_sections_and_hides_unclaimed_system_listeners() {
+        let mut report = render_fixture(
+            Vec::new(),
+            vec![port_report(8000, true), port_report(9999, false)],
+        );
+        report.findings.push(Finding {
+            severity: Severity::Warn,
+            code: "unclaimed_listener".to_string(),
+            message: "known port 8000 is listening".to_string(),
+            detail: Some("codex:pid100".to_string()),
+        });
+
+        let text = render_report(&report, false, false);
+
+        assert!(text.starts_with("Arbiter scan at "));
+        assert!(text.contains("on test-host"));
+        assert!(text.contains("LEASES (1 active)"));
+        assert!(text.contains("agent-a"));
+        assert!(text.contains("WORKTREES (1)"));
+        assert!(text.contains("agents=codex:100"));
+        assert!(text.contains("PORTS (1)"));
+        assert!(text.contains("8000"));
+        assert!(
+            !text.contains("9999"),
+            "unknown unclaimed listener must be hidden by default"
+        );
+        assert!(text.contains("1 unclaimed system listener(s) hidden"));
+        assert!(text.contains("SERVICES (1)"));
+        assert!(text.contains("com.kearm.tetra-vllm-tunnel"));
+        assert!(text.contains("port=18317"));
+        assert!(text.contains("FINDINGS (1)"));
+        assert!(text.contains("[warn ] unclaimed_listener"));
+        assert!(text.contains("codex:pid100"));
+
+        let all = render_report(&report, false, true);
+        assert!(all.contains("PORTS (2)"));
+        assert!(all.contains("9999"));
+        assert!(!all.contains("hidden"));
+    }
+
+    #[test]
+    fn render_report_summary_and_strict_note() {
+        let findings = vec![
+            Finding {
+                severity: Severity::Error,
+                code: "shared_worktree".to_string(),
+                message: "two sessions".to_string(),
+                detail: None,
+            },
+            Finding {
+                severity: Severity::Warn,
+                code: "stale_git_lock".to_string(),
+                message: "stale lock".to_string(),
+                detail: Some("age 1h".to_string()),
+            },
+        ];
+        let report = render_fixture(findings, Vec::new());
+
+        let text = render_report(&report, true, false);
+
+        assert!(text.contains("[error] shared_worktree"));
+        assert!(text.contains("[warn ] stale_git_lock"));
+        assert!(text.contains("        age 1h"));
+        assert!(text.contains("summary: 1 error(s), 1 warning(s)"));
+        assert!(text.contains("strict mode: warnings are treated as failures"));
+
+        let lenient = render_report(&report, false, false);
+        assert!(!lenient.contains("strict mode"));
+    }
+
+    #[test]
+    fn render_report_empty_report() {
+        let report = ScanReport {
+            generated_at: 0.0,
+            host: "test-host".to_string(),
+            leases: Vec::new(),
+            waiters: Vec::new(),
+            worktrees: Vec::new(),
+            ports: Vec::new(),
+            services: Vec::new(),
+            locks: Vec::new(),
+            agents: Vec::new(),
+            findings: Vec::new(),
+        };
+
+        let text = render_report(&report, true, false);
+
+        assert!(text.contains("LEASES (0 active)"));
+        assert!(text.contains("WORKTREES (0)"));
+        assert!(text.contains("PORTS (0)"));
+        assert!(text.contains("SERVICES (0)"));
+        assert!(text.contains("FINDINGS (0)"));
+        assert!(text.contains("summary: 0 error(s), 0 warning(s)"));
+        assert!(!text.contains("strict mode"));
     }
 }

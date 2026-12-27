@@ -303,9 +303,9 @@ fn idle_matches(body: &str, key: &str, expected: &serde_json::Value) -> Result<b
         if name != key {
             continue;
         }
-        let Some(raw_value) = fields.next() else {
-            continue;
-        };
+        let raw_value = fields
+            .next()
+            .ok_or_else(|| Error::Failed(format!("metric {key} is missing a numeric value")))?;
         found = true;
         let value: f64 = raw_value.parse().map_err(|_| {
             Error::Failed(format!(
@@ -350,10 +350,16 @@ fn http_get(url: &str, timeout: Duration) -> Result<(u16, String)> {
         .map_err(|e| Error::Failed(format!("cannot connect to {host}:{port}: {e}")))?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
+    let host_header = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: arbiter\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: arbiter\r\n\r\n"
     );
     stream.write_all(request.as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     let status = response
@@ -454,5 +460,100 @@ mod tests {
             split_authority("localhost").unwrap(),
             ("localhost".into(), 80)
         );
+    }
+
+    #[test]
+    fn rejects_invalid_authority_ports_and_ipv6() {
+        assert!(split_authority("127.0.0.1:not-a-port").is_err());
+        assert!(split_authority("[::1:8000").is_err());
+        assert_eq!(split_authority("[::1]").unwrap(), ("::1".into(), 80));
+        assert!(http_get("https://127.0.0.1/metrics", Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn rejects_non_2xx_http_responses() {
+        let (status, _body) =
+            serve_once("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert_eq!(status, 503);
+        assert!(!(200..300).contains(&status));
+    }
+
+    #[test]
+    fn reports_malformed_http_responses() {
+        assert!(serve_once("not HTTP at all\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn malformed_json_is_treated_as_prometheus_and_fails() {
+        let body = "{\"active\": 0";
+        assert!(idle_matches(body, "active", &serde_json::json!(0)).is_err());
+    }
+
+    #[test]
+    fn malformed_prometheus_values_are_rejected() {
+        assert!(idle_matches("active not-a-number\n", "active", &serde_json::json!(0)).is_err());
+        assert!(idle_matches("active{model=\"x\"\n", "active", &serde_json::json!(0)).is_err());
+    }
+
+    #[test]
+    fn missing_idle_key_is_an_explicit_failure() {
+        let config = crate::config::ServiceConfig {
+            idle_url: Some("http://127.0.0.1:1/metrics".into()),
+            idle_key: None,
+            ..Default::default()
+        };
+        assert!(!idle_gate_applies(&config, false));
+        assert!(idle_matches("{\"other\": 0}", "active", &serde_json::json!(0)).is_err());
+    }
+
+    #[test]
+    fn health_only_service_has_no_idle_gate() {
+        let config = crate::config::ServiceConfig {
+            health_url: Some("http://127.0.0.1:1/health".into()),
+            ..Default::default()
+        };
+        assert!(config.idle_url.is_none());
+        assert!(config.idle_key.is_none());
+        assert!(!idle_gate_applies(&config, false));
+    }
+
+    #[test]
+    fn bracketed_ipv6_authority_is_sent_as_a_host_header() {
+        let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            socket.read_to_string(&mut request).unwrap();
+            assert!(request.contains("Host: [::1]\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let (status, _) = http_get(
+            &format!("http://[::1]:{port}/health"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        thread.join().unwrap();
+        assert_eq!(status, 200);
+    }
+
+    fn serve_once(response: &str) -> Result<(u16, String)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let response = response.to_string();
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            socket.read_to_string(&mut request).unwrap();
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        let result = http_get(
+            &format!("http://127.0.0.1:{port}/metrics"),
+            Duration::from_secs(2),
+        );
+        thread.join().unwrap();
+        result
     }
 }

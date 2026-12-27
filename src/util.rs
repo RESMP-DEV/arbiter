@@ -204,3 +204,216 @@ pub fn truncate(text: &str, max: usize) -> String {
 pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn env_test_lock() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            Self {
+                saved: keys.iter().map(|key| (*key, env::var_os(key))).collect(),
+            }
+        }
+
+        fn set(&self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
+            // SAFETY: every env-mutating test holds the shared env mutex, and
+            // no test reads these variables without holding that mutex.
+            unsafe { env::set_var(key, value) };
+        }
+
+        fn remove(&self, key: &str) {
+            // SAFETY: see `set`; the caller owns the shared env mutex.
+            unsafe { env::remove_var(key) };
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: the mutex guard is dropped after this value, so this
+            // restore still happens under the shared env mutex.
+            for (key, value) in &self.saved {
+                if let Some(value) = value {
+                    unsafe { env::set_var(key, value) };
+                } else {
+                    unsafe { env::remove_var(key) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canonicalizes_existing_paths() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+
+        assert_eq!(
+            canonicalize_lenient(&file).unwrap(),
+            file.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn canonicalizes_nested_missing_paths_from_nearest_existing_ancestor() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("a/./b/../missing/deeper");
+
+        assert_eq!(
+            canonicalize_lenient(&path).unwrap(),
+            temp.path().canonicalize().unwrap().join("a/missing/deeper")
+        );
+    }
+
+    #[test]
+    fn normalizes_dot_components_lexically() {
+        assert_eq!(
+            normalize_lexically(Path::new("/tmp/./a/../b")),
+            PathBuf::from("/tmp/b")
+        );
+        assert_eq!(normalize_lexically(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn parses_valid_durations() {
+        assert_eq!(parse_duration("5").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_duration(" 1m 30s ").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7_200));
+    }
+
+    #[test]
+    fn rejects_invalid_durations() {
+        for raw in ["", "abc", "12 potatoes", "-1s"] {
+            assert!(
+                parse_duration(raw).is_err(),
+                "expected {raw:?} to be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_zero_durations() {
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("0s").unwrap(), Duration::ZERO);
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(Duration::ZERO), "0s");
+        assert_eq!(format_duration(Duration::from_secs(90)), "1m 30s");
+        assert_eq!(format_duration(Duration::from_secs(3_600)), "1h");
+    }
+
+    #[test]
+    fn expands_only_a_leading_tilde_component() {
+        let _lock = test_support::env_test_lock();
+        let env = EnvVarGuard::new(&["HOME"]);
+        env.set("HOME", "/tmp/arbiter-home");
+
+        assert_eq!(
+            expand_tilde(Path::new("~/cache")),
+            PathBuf::from("/tmp/arbiter-home/cache")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("~")),
+            PathBuf::from("/tmp/arbiter-home")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("prefix/~")),
+            PathBuf::from("prefix/~")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("~other/cache")),
+            PathBuf::from("~other/cache")
+        );
+        assert_eq!(expand_tilde(Path::new("")), PathBuf::from(""));
+    }
+
+    #[test]
+    fn state_dir_env_overrides_follow_precedence() {
+        let _lock = test_support::env_test_lock();
+        let env = EnvVarGuard::new(&["HOME", "ARBITER_STATE_DIR", "XDG_STATE_HOME"]);
+        env.set("HOME", "/tmp/arbiter-home");
+        env.set("ARBITER_STATE_DIR", "~/state");
+        env.set("XDG_STATE_HOME", "/tmp/xdg-state");
+
+        assert_eq!(
+            state_dir().unwrap(),
+            PathBuf::from("/tmp/arbiter-home/state")
+        );
+
+        env.remove("ARBITER_STATE_DIR");
+        assert_eq!(
+            state_dir().unwrap(),
+            PathBuf::from("/tmp/xdg-state/arbiter")
+        );
+
+        env.remove("XDG_STATE_HOME");
+        assert_eq!(
+            state_dir().unwrap(),
+            PathBuf::from("/tmp/arbiter-home/.local/state/arbiter")
+        );
+    }
+
+    #[test]
+    fn config_path_env_overrides_follow_precedence() {
+        let _lock = test_support::env_test_lock();
+        let env = EnvVarGuard::new(&["HOME", "ARBITER_CONFIG", "XDG_CONFIG_HOME"]);
+        env.set("HOME", "/tmp/arbiter-home");
+        env.set("ARBITER_CONFIG", "~/arbiter.toml");
+        env.set("XDG_CONFIG_HOME", "/tmp/xdg-config");
+
+        assert_eq!(
+            config_path().unwrap(),
+            PathBuf::from("/tmp/arbiter-home/arbiter.toml")
+        );
+
+        env.remove("ARBITER_CONFIG");
+        assert_eq!(
+            config_path().unwrap(),
+            PathBuf::from("/tmp/xdg-config/arbiter/config.toml")
+        );
+
+        env.remove("XDG_CONFIG_HOME");
+        assert_eq!(
+            config_path().unwrap(),
+            PathBuf::from("/tmp/arbiter-home/.config/arbiter/config.toml")
+        );
+    }
+
+    #[test]
+    fn truncates_by_character_count() {
+        assert_eq!(truncate("abc", 3), "abc");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("éèêë", 3), "éè…");
+        assert_eq!(truncate("abc", 0), "…");
+    }
+
+    #[test]
+    fn one_line_collapses_all_whitespace() {
+        assert_eq!(one_line("  a\tb\n\nc  \n"), "a b c");
+        assert_eq!(one_line("single"), "single");
+        assert_eq!(one_line(" \t\n"), "");
+    }
+}

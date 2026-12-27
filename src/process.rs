@@ -163,7 +163,7 @@ fn split_endpoint(value: &str) -> Option<(String, u16)> {
     if let Some((host, port)) = value.rsplit_once(':') {
         let port = port.parse::<u16>().ok()?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        let host = if host.is_empty() || host == "*" {
+        let host = if host.is_empty() || host == "*" || host == "::" {
             "*".to_string()
         } else {
             host.to_string()
@@ -227,6 +227,32 @@ pub fn command_basename(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    /// Tests that install command overrides mutate process-global state, so
+    /// serialize them; unrelated tests can still run in parallel.
+    static COMMAND_OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn write_executable_script(name: &str, body: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "arbiter-process-test-{}-{}-{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn cleanup_script(path: &PathBuf) {
+        drop(std::fs::remove_file(path));
+    }
 
     #[test]
     fn parses_endpoints() {
@@ -246,5 +272,200 @@ mod tests {
             "ccr-rust"
         );
         assert_eq!(command_basename("zcode-cli"), "zcode-cli");
+    }
+
+    #[test]
+    fn parses_ipv6_and_wildcard_endpoints() {
+        assert_eq!(split_endpoint("[::1]:18317"), Some(("::1".into(), 18317)));
+        assert_eq!(split_endpoint("[::]:3456"), Some(("*".into(), 3456)));
+        assert_eq!(split_endpoint("*:8000"), Some(("*".into(), 8000)));
+        assert_eq!(
+            split_endpoint("localhost:18317"),
+            Some(("localhost".into(), 18317))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_endpoints() {
+        assert_eq!(split_endpoint(""), None);
+        assert_eq!(split_endpoint("   "), None);
+        assert_eq!(split_endpoint("[::1]:not-a-port"), None);
+        assert_eq!(split_endpoint("[::1]:70000"), None);
+        assert_eq!(split_endpoint("127.0.0.1:"), None);
+        assert_eq!(split_endpoint("::1:18317"), Some(("::1".into(), 18317)));
+    }
+
+    #[test]
+    fn take_token_splits_whitespace_and_reports_exhaustion() {
+        let mut rest = "  42  command ";
+        assert_eq!(take_token(&mut rest), Some("42"));
+        assert_eq!(take_token(&mut rest), Some("command"));
+        assert_eq!(rest, " ");
+        assert_eq!(take_token(&mut rest), None);
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn ps_table_parses_rows_and_skips_malformed_lines() {
+        let _guard = COMMAND_OVERRIDE_LOCK.lock().unwrap();
+        let script = write_executable_script(
+            "ps",
+            "#!/bin/sh\ncat <<'EOF'\n  1     0 /sbin/launchd\nnot-a-pid junk\n  7\nbad-pid 1 command\n  42  7 /usr/local/bin/agent --flag value with  spaces\n\nEOF\n",
+        );
+        let old = std::env::var_os("ARBITER_PS");
+        unsafe { std::env::set_var("ARBITER_PS", &script) };
+        let table = ps_table();
+        if let Some(old) = old {
+            unsafe { std::env::set_var("ARBITER_PS", old) };
+        } else {
+            unsafe { std::env::remove_var("ARBITER_PS") };
+        }
+        cleanup_script(&script);
+
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[&1].ppid, 0);
+        assert_eq!(table[&1].command, "/sbin/launchd");
+        assert_eq!(table[&42].ppid, 7);
+        assert_eq!(
+            table[&42].command,
+            "/usr/local/bin/agent --flag value with  spaces"
+        );
+    }
+
+    #[test]
+    fn ps_table_returns_empty_when_process_binary_fails() {
+        let _guard = COMMAND_OVERRIDE_LOCK.lock().unwrap();
+        let script = write_executable_script("ps-fail", "#!/bin/sh\nexit 3\n");
+        let old = std::env::var_os("ARBITER_PS");
+        unsafe { std::env::set_var("ARBITER_PS", &script) };
+        assert!(ps_table().is_empty());
+        if let Some(old) = old {
+            unsafe { std::env::set_var("ARBITER_PS", old) };
+        } else {
+            unsafe { std::env::remove_var("ARBITER_PS") };
+        }
+        cleanup_script(&script);
+    }
+
+    #[test]
+    fn ancestors_walks_child_to_root_and_stops_on_cycles() {
+        let mut table = BTreeMap::new();
+        table.insert(
+            1,
+            ProcInfo {
+                ppid: 0,
+                command: "launchd".into(),
+            },
+        );
+        table.insert(
+            10,
+            ProcInfo {
+                ppid: 1,
+                command: "parent".into(),
+            },
+        );
+        table.insert(
+            20,
+            ProcInfo {
+                ppid: 10,
+                command: "child".into(),
+            },
+        );
+        table.insert(
+            30,
+            ProcInfo {
+                ppid: 31,
+                command: "cycle-a".into(),
+            },
+        );
+        table.insert(
+            31,
+            ProcInfo {
+                ppid: 30,
+                command: "cycle-b".into(),
+            },
+        );
+        table.insert(
+            40,
+            ProcInfo {
+                ppid: 40,
+                command: "self-parent".into(),
+            },
+        );
+
+        assert!(ancestors(1, &table).is_empty());
+        assert_eq!(ancestors(20, &table), vec![10, 1]);
+        let cycle = ancestors(30, &table);
+        assert_eq!(cycle.len(), 65);
+        assert_eq!(&cycle[..4], &[31, 30, 31, 30]);
+        assert!(ancestors(40, &table).is_empty());
+        assert!(ancestors(999, &table).is_empty());
+    }
+
+    #[test]
+    fn command_basename_handles_empty_and_whitespace() {
+        assert_eq!(command_basename(""), "");
+        assert_eq!(command_basename("   "), "");
+        assert_eq!(command_basename("/PATH/TO/Agent"), "agent");
+    }
+
+    #[test]
+    fn launchctl_pid_parses_launchd_output() {
+        let _guard = COMMAND_OVERRIDE_LOCK.lock().unwrap();
+        let script = write_executable_script(
+            "launchctl-ok",
+            "#!/bin/sh\ncat <<'EOF'\n{\n\t\"Label\" = \"com.example.agent\";\n\t\"PID\" = 18317;\n\t\"State\" = \"running\";\n};\nEOF\n",
+        );
+        let old = std::env::var_os("ARBITER_LAUNCHCTL_BIN");
+        unsafe { std::env::set_var("ARBITER_LAUNCHCTL_BIN", &script) };
+        let pid = launchctl_pid("com.example.agent");
+        if let Some(old) = old {
+            unsafe { std::env::set_var("ARBITER_LAUNCHCTL_BIN", old) };
+        } else {
+            unsafe { std::env::remove_var("ARBITER_LAUNCHCTL_BIN") };
+        }
+        cleanup_script(&script);
+        assert_eq!(pid, Some(18317));
+    }
+
+    #[test]
+    fn launchctl_pid_rejects_error_and_missing_pid() {
+        let _guard = COMMAND_OVERRIDE_LOCK.lock().unwrap();
+        let failing = write_executable_script(
+            "launchctl-error",
+            "#!/bin/sh\necho \"com.example.agent: No such process\" >&2\nexit 3\n",
+        );
+        let no_pid = write_executable_script(
+            "launchctl-no-pid",
+            "#!/bin/sh\ncat <<'EOF'\n{\n\t\"Label\" = \"com.example.agent\";\n\t\"State\" = \"not running\";\n};\nEOF\n",
+        );
+        let old = std::env::var_os("ARBITER_LAUNCHCTL_BIN");
+
+        unsafe { std::env::set_var("ARBITER_LAUNCHCTL_BIN", &failing) };
+        assert_eq!(launchctl_pid("com.example.agent"), None);
+        unsafe { std::env::set_var("ARBITER_LAUNCHCTL_BIN", &no_pid) };
+        assert_eq!(launchctl_pid("com.example.agent"), None);
+
+        if let Some(old) = old {
+            unsafe { std::env::set_var("ARBITER_LAUNCHCTL_BIN", old) };
+        } else {
+            unsafe { std::env::remove_var("ARBITER_LAUNCHCTL_BIN") };
+        }
+        cleanup_script(&failing);
+        cleanup_script(&no_pid);
+    }
+
+    #[test]
+    fn launchctl_pid_returns_none_for_missing_binary() {
+        let _guard = COMMAND_OVERRIDE_LOCK.lock().unwrap();
+        let old = std::env::var_os("ARBITER_LAUNCHCTL_BIN");
+        unsafe { std::env::set_var("ARBITER_LAUNCHCTL_BIN", "/nonexistent/arbiter-launchctl") };
+        assert_eq!(launchctl_pid("com.example.agent"), None);
+        assert!(launchctl_kickstart("com.example.agent").is_err());
+        if let Some(old) = old {
+            unsafe { std::env::set_var("ARBITER_LAUNCHCTL_BIN", old) };
+        } else {
+            unsafe { std::env::remove_var("ARBITER_LAUNCHCTL_BIN") };
+        }
     }
 }
