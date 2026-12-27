@@ -21,9 +21,18 @@ codex-skills = "/Users/kearm/.codex/skills/.system"
 
 [scan]
 roots = [
-  "/Users/kearm/lapis",
-  "/Users/kearm/peeklytic",
+  "/Users/kearm/arbiter",
   "/Users/kearm/ccr-rust",
+  "/Users/kearm/ccr-worker-launcher",
+  "/Users/kearm/ff-assist",
+  "/Users/kearm/fp4-agent-dominance",
+  "/Users/kearm/lapis",
+  "/Users/kearm/openrabbit",
+  "/Users/kearm/peeklytic",
+  "/Users/kearm/permctl",
+  "/Users/kearm/rdma-flash",
+  "/Users/kearm/tetra-guard",
+  "/Users/kearm/toolbelt",
 ]
 known_ports = [3456, 3457, 3458, 3461, 3462, 8000, 8788, 8791, 18317, 19530, 6379]
 stale_lock_after = "10m"
