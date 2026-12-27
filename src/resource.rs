@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -475,16 +476,47 @@ fn parse_port(raw: &str) -> Result<(String, u16, String)> {
 
 fn normalize_host(raw: &str) -> String {
     let raw = raw.trim();
-    let raw = raw.trim_start_matches('[').trim_end_matches(']');
-    match raw {
+    let host = if raw.len() >= 2 && raw.starts_with('[') && raw.ends_with(']') {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let host = host.to_ascii_lowercase();
+    match host.as_str() {
         "" | "*" | "0.0.0.0" | "::" => "*".to_string(),
         "localhost" => "127.0.0.1".to_string(),
-        other => other.to_string(),
+        other => {
+            // Canonicalize equivalent spellings such as [::1] and ::1.
+            // Unbracketed IPv6 is supplied through the host@port spelling so
+            // the port remains unambiguous.
+            if let Ok(ip) = other.parse::<Ipv6Addr>() {
+                if ip.is_unspecified() {
+                    "*".to_string()
+                } else {
+                    ip.to_string()
+                }
+            } else if let Ok(ip) = other.parse::<Ipv4Addr>() {
+                if ip.is_unspecified() {
+                    "*".to_string()
+                } else {
+                    ip.to_string()
+                }
+            } else {
+                other.to_string()
+            }
+        }
     }
 }
 
-fn hosts_overlap(a: &str, b: &str) -> bool {
-    a == "*" || b == "*" || a == b
+fn is_loopback_host(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(host == "localhost")
+}
+
+pub fn hosts_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (normalize_host(a), normalize_host(b));
+    a == "*" || b == "*" || a == b || (is_loopback_host(&a) && is_loopback_host(&b))
 }
 
 #[cfg(test)]
@@ -546,6 +578,135 @@ mod tests {
         assert!(!all.conflicts_with(&udp, true));
         let other = parse("port:8001");
         assert!(!all.conflicts_with(&other, true));
+    }
+
+    #[test]
+    fn wildcard_ports_conflict_with_specific_hosts_both_ways() {
+        let wildcard = parse("port:8000");
+        let local = parse("port:8000@127.0.0.1");
+        assert!(wildcard.conflicts_with(&local, true));
+        assert!(local.conflicts_with(&wildcard, true));
+    }
+
+    #[test]
+    fn port_hosts_normalize_wildcards_and_loopback() {
+        for spec in [
+            "port:8000@*",
+            "port:8000@0.0.0.0",
+            "port:8000@[::]",
+            "port:8000@::",
+        ] {
+            assert_eq!(parse(spec).host.as_deref(), Some("*"), "{spec}");
+        }
+        assert_eq!(
+            parse("port:8000@localhost").host.as_deref(),
+            Some("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn port_ipv6_bracketed_and_unbracketed_spellings_match() {
+        let bracketed = parse("port:[::1]:8000");
+        let host_at_port = parse("port:8000@::1");
+        assert_eq!(bracketed.host.as_deref(), Some("::1"));
+        assert_eq!(host_at_port.host.as_deref(), Some("::1"));
+        assert!(bracketed.conflicts_with(&host_at_port, true));
+
+        let bracketed_any = parse("port:[::]:8000");
+        let bare_any = parse("port:8000@::");
+        assert_eq!(bracketed_any.host.as_deref(), Some("*"));
+        assert_eq!(bare_any.host.as_deref(), Some("*"));
+        assert!(bracketed_any.conflicts_with(&bracketed, true));
+        assert!(bare_any.conflicts_with(&host_at_port, true));
+    }
+
+    #[test]
+    fn device_resources_are_exact_and_kind_scoped() {
+        let optane = parse("device:tetra-optane");
+        assert_eq!(optane.kind, Kind::Device);
+        assert_eq!(optane.key, "tetra-optane");
+        assert_eq!(optane.mode, Mode::Exclusive);
+        assert!(optane.conflicts_with(&parse("device:tetra-optane"), true));
+        assert!(!optane.conflicts_with(&parse("device:tetra-optane-2"), true));
+        assert!(!optane.conflicts_with(&parse("name:tetra-optane"), true));
+    }
+
+    #[test]
+    fn device_numeric_instances_are_distinct() {
+        let gpu0 = parse("device:gpu:0");
+        assert_eq!(gpu0.key, "gpu:0");
+        assert!(gpu0.conflicts_with(&parse("device:gpu:0"), true));
+        assert!(!gpu0.conflicts_with(&parse("device:gpu:1"), true));
+    }
+
+    #[test]
+    fn pool_resources_conflict_only_on_exact_key() {
+        let pool = parse("pool:cuda");
+        assert_eq!(pool.kind, Kind::Pool);
+        assert_eq!(pool.key, "cuda");
+        assert!(pool.conflicts_with(&parse("pool:cuda"), true));
+        assert!(!pool.conflicts_with(&parse("pool:cuda-2"), true));
+    }
+
+    #[test]
+    fn name_resources_conflict_only_on_exact_key() {
+        let name = parse("name:release-gate");
+        assert_eq!(name.kind, Kind::Name);
+        assert_eq!(name.key, "release-gate");
+        assert!(name.conflicts_with(&parse("name:release-gate"), true));
+        assert!(!name.conflicts_with(&parse("name:release-gate-2"), true));
+        assert!(Resource::parse("name:release-gate:ro", &config(), Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn worktree_is_exact_while_path_covers_descendants() {
+        let worktree = parse("worktree:/repo");
+        assert!(worktree.exact);
+        assert!(worktree.is_worktree());
+        assert!(worktree.conflicts_with(&parse("worktree:/repo"), true));
+        assert!(!worktree.conflicts_with(&parse("worktree:/repo/src"), true));
+
+        let plain = parse("path:/repo");
+        assert!(!plain.exact);
+        assert!(plain.conflicts_with(&parse("path:/repo/src"), true));
+        assert!(parse("path:/repo/src").conflicts_with(&plain, true));
+    }
+
+    #[test]
+    fn malformed_ports_are_rejected() {
+        for spec in [
+            "port:70000",
+            "port:-1",
+            "port:none",
+            "port:0",
+            "port:8000/icmp",
+        ] {
+            assert!(
+                Resource::parse(spec, &config(), Path::new("/tmp")).is_err(),
+                "{spec} unexpectedly parsed"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_specs_and_modifiers_are_rejected() {
+        assert!(Resource::parse("", &config(), Path::new("/tmp")).is_err());
+        assert!(Resource::parse("path", &config(), Path::new("/tmp")).is_err());
+        assert!(Resource::parse("path:", &config(), Path::new("/tmp")).is_err());
+        assert!(Resource::parse("oracle:/repo", &config(), Path::new("/tmp")).is_err());
+        assert!(Resource::parse("name:release:ro", &config(), Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn loopback_hosts_conflict_across_ipv4_ipv6_and_localhost() {
+        let cfg = config();
+        let loopback = Resource::parse("port:8000@127.0.0.1", &cfg, Path::new("/tmp")).unwrap();
+        let ipv6_loopback = Resource::parse("port:8000@::1", &cfg, Path::new("/tmp")).unwrap();
+        assert!(loopback.conflicts_with(&ipv6_loopback, false));
+        assert!(ipv6_loopback.conflicts_with(&loopback, false));
+        assert!(hosts_overlap("127.0.0.1", "127.0.0.2"));
+        assert!(hosts_overlap("localhost", "[::1]"));
+        assert!(!hosts_overlap("127.0.0.1", "10.0.0.1"));
     }
 
     #[test]

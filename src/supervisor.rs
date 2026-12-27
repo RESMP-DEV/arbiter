@@ -269,12 +269,167 @@ fn shell_escape(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::time::Instant;
+
     use super::*;
+
+    struct StateDirEnv {
+        saved: Option<OsString>,
+    }
+
+    impl StateDirEnv {
+        fn set(path: &Path) -> Self {
+            let saved = std::env::var_os("ARBITER_STATE_DIR");
+            // SAFETY: the shared test environment lock is held for this entire
+            // guard's lifetime.
+            unsafe { std::env::set_var("ARBITER_STATE_DIR", path) };
+            Self { saved }
+        }
+    }
+
+    impl Drop for StateDirEnv {
+        fn drop(&mut self) {
+            // SAFETY: the shared test environment lock is still held while
+            // this guard is dropped.
+            unsafe {
+                if let Some(saved) = &self.saved {
+                    std::env::set_var("ARBITER_STATE_DIR", saved);
+                } else {
+                    std::env::remove_var("ARBITER_STATE_DIR");
+                }
+            }
+        }
+    }
+
+    fn with_temp_store<T>(test: impl FnOnce(&Store, &Path) -> T) -> T {
+        let _env_lock = crate::util::test_support::env_test_lock();
+        let state = tempfile::tempdir().unwrap();
+        let _env = StateDirEnv::set(state.path());
+        let store = Store::open(Config::default()).unwrap();
+        test(&store, state.path())
+    }
+
+    fn options(command: Vec<OsString>, claims: Vec<Resource>) -> RunOptions {
+        RunOptions {
+            command,
+            claims,
+            class: LeaseClass::Normal,
+            agent: "test-agent".into(),
+            agent_pid: None,
+            ttl: Duration::from_secs(60),
+            wait: Duration::ZERO,
+            reason: "unit test".into(),
+        }
+    }
 
     #[test]
     fn shell_escape_roundtrips_simple() {
         assert_eq!(shell_escape("git"), "git");
         assert_eq!(shell_escape("a b"), "'a b'");
         assert_eq!(shell_escape("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn shell_escape_handles_quotes_spaces_metacharacters_and_empty() {
+        assert_eq!(shell_escape(""), "''");
+        assert_eq!(
+            shell_escape("plain-arg_1.0/x=y:z@p%+"),
+            "plain-arg_1.0/x=y:z@p%+"
+        );
+        assert_eq!(shell_escape("two words"), "'two words'");
+        assert_eq!(shell_escape("it's"), "'it'\\''s'");
+        assert_eq!(shell_escape("say \"hi\""), "'say \"hi\"'");
+        assert_eq!(
+            shell_escape("a;b&c|d$e`f\\g*h?i!j<k>l(m)n#o"),
+            "'a;b&c|d$e`f\\g*h?i!j<k>l(m)n#o'"
+        );
+        assert_eq!(shell_escape("line\nbreak\ttab"), "'line\nbreak\ttab'");
+    }
+
+    #[test]
+    fn render_command_preserves_argument_boundaries() {
+        let command = vec![
+            OsString::from("git"),
+            OsString::from("commit"),
+            OsString::from("-m"),
+            OsString::from("two words"),
+            OsString::from(""),
+        ];
+        assert_eq!(render_command(&command), "git commit -m 'two words' ''");
+    }
+
+    #[test]
+    fn child_environment_contains_lease_and_worktree_variables() {
+        let worktree = tempfile::tempdir().unwrap();
+        let resource = Resource::parse(
+            &format!("worktree:{}", worktree.path().display()),
+            &Config::default(),
+            Path::new("/"),
+        )
+        .unwrap();
+        let script = "printf '%s\\n' \"$ARBITER_AGENT\" \"$ARBITER_LEASE_GROUP\" \
+                      \"$ARBITER_LEASE_IDS\" \"$ARBITER_STATE_DIR\" \"$ARBITER_WORKTREE\" > \"$1\"";
+
+        with_temp_store(|store, state_dir| {
+            let output = state_dir.join("child-env.txt");
+            let command = vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from(script),
+                OsString::from("sh"),
+                output.as_os_str().to_os_string(),
+            ];
+
+            let code = run(store, options(command, vec![resource.clone()])).unwrap();
+            assert_eq!(code, 0);
+
+            let text = std::fs::read_to_string(&output).unwrap();
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("test-agent"));
+            assert!(!lines.next().unwrap().is_empty(), "lease group");
+            assert!(!lines.next().unwrap().is_empty(), "lease ids");
+            assert_eq!(lines.next(), Some(state_dir.to_str().unwrap()));
+            assert_eq!(
+                lines.next(),
+                Some(resource.path().unwrap().to_str().unwrap())
+            );
+            assert_eq!(lines.next(), None);
+        });
+    }
+
+    #[test]
+    fn fast_exit_with_short_ttl_releases_without_waiting_for_heartbeat() {
+        let started = Instant::now();
+
+        with_temp_store(|store, _| {
+            let resource =
+                Resource::parse("name:fast-exit", &Config::default(), Path::new("/")).unwrap();
+            let command = vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("exit 7"),
+            ];
+            let mut run_options = options(command, vec![resource]);
+            run_options.agent = "test-fast-exit".into();
+            run_options.ttl = Duration::from_millis(1);
+
+            let code = run(store, run_options).unwrap();
+            assert_eq!(code, 7);
+            assert!(
+                store
+                    .active()
+                    .unwrap()
+                    .iter()
+                    .all(|lease| lease.agent != "test-fast-exit"),
+                "fast-exit lease must be released"
+            );
+        });
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "fast child should not wait for the minimum heartbeat interval"
+        );
     }
 }

@@ -261,6 +261,7 @@ protected_paths = []
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn parses_global_config() {
@@ -311,5 +312,108 @@ services = ["com.kearm.portal"]
         assert_eq!(repo.project.name, "lapis");
         assert_eq!(repo.resources.ports, vec![8000]);
         assert_eq!(repo.auto.claims.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exposes_expected_default_values() {
+        let cfg = Config::default();
+
+        assert_eq!(cfg.defaults.ttl, Duration::from_secs(30 * 60));
+        assert_eq!(cfg.defaults.wait, Duration::ZERO);
+        assert_eq!(cfg.defaults.heartbeat, Duration::from_secs(10));
+        assert_eq!(cfg.defaults.git_lease_ttl, Duration::from_secs(5 * 60));
+        assert_eq!(cfg.paths.case_insensitive, None);
+        assert_eq!(cfg.paths.is_case_insensitive(), cfg!(target_os = "macos"));
+        assert!(cfg.pools.is_empty());
+        assert!(cfg.caches.is_empty());
+        assert!(cfg.services.is_empty());
+        assert!(cfg.scan.roots.is_empty());
+        assert!(cfg.scan.known_ports.is_empty());
+        assert_eq!(cfg.scan.stale_lock_after, Duration::from_secs(10 * 60));
+        assert!(cfg.scan.include_dirty);
+        assert_eq!(cfg.git.binary, None);
+        assert!(cfg.git.guard);
+    }
+
+    #[test]
+    fn rejects_invalid_duration_strings() {
+        for invalid in ["not-a-duration", "1 potato", ""] {
+            let raw = format!("[defaults]\nttl = {invalid:?}\nheartbeat = \"10s\"\n");
+            assert!(
+                toml::from_str::<Config>(&raw).is_err(),
+                "expected ttl {invalid:?} to be invalid"
+            );
+
+            let service = format!(
+                "[services.portal]\nidle_timeout = {invalid:?}\nhealth_timeout = \"60s\"\n"
+            );
+            assert!(
+                toml::from_str::<Config>(&format!(
+                    "[defaults]\nttl = \"30m\"\nheartbeat = \"10s\"\n{service}"
+                ))
+                .is_err(),
+                "expected service timeout to be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn uses_service_defaults_for_omitted_fields() {
+        let service = ServiceConfig::default();
+        assert_eq!(service.idle_value, serde_json::Value::from(0));
+        assert_eq!(service.idle_timeout, Duration::from_secs(60));
+        assert_eq!(service.health_timeout, Duration::from_secs(60));
+        assert_eq!(service.label("portal"), "portal");
+
+        let raw = "[defaults]\nttl = \"30m\"\nheartbeat = \"10s\"\n\n[services.portal]\n";
+        let cfg: Config = toml::from_str(raw).unwrap();
+        let service = cfg.service("portal").unwrap();
+        assert_eq!(service.port, None);
+        assert_eq!(service.launchd_label, None);
+        assert_eq!(service.idle_url, None);
+        assert_eq!(service.idle_key, None);
+        assert_eq!(service.idle_value, serde_json::Value::from(0));
+        assert_eq!(service.idle_timeout, Duration::from_secs(60));
+        assert_eq!(service.health_url, None);
+        assert_eq!(service.health_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn missing_global_config_loads_defaults() {
+        let temp = TempDir::new().unwrap();
+        let missing = temp.path().join("missing.toml");
+
+        let loaded = Config::load(Some(&missing)).unwrap();
+        assert_eq!(format!("{loaded:?}"), format!("{:?}", Config::default()));
+    }
+
+    #[test]
+    fn missing_repo_config_returns_none() {
+        let temp = TempDir::new().unwrap();
+
+        assert!(RepoConfig::load(temp.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn empty_repo_config_uses_section_defaults() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join(".arbiter.toml");
+        fs::write(&path, "").unwrap();
+
+        let repo = RepoConfig::load(temp.path()).unwrap().unwrap();
+        assert_eq!(repo.project.name, "");
+        assert_eq!(repo.auto.claims, None);
+        assert!(repo.resources.ports.is_empty());
+        assert!(repo.resources.services.is_empty());
+        assert!(repo.resources.protected_paths.is_empty());
+    }
+
+    #[test]
+    fn rejects_unknown_repo_config_keys() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join(".arbiter.toml");
+        fs::write(&path, "[bogus]\nvalue = true\n").unwrap();
+
+        assert!(RepoConfig::load(temp.path()).is_err());
     }
 }

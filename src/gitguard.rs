@@ -375,46 +375,59 @@ fn refs_claim(common_dir: &Path, config: &Config) -> Result<Resource> {
 
 fn working_dir(args: &[OsString]) -> Result<PathBuf> {
     let mut dir = std::env::current_dir()?;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    let end = subcommand_index(args).unwrap_or(args.len());
+    let mut index = 0;
+    while index < end {
+        let arg = &args[index];
         if arg == "-C" {
-            if let Some(value) = iter.next() {
+            if let Some(value) = args.get(index + 1) {
                 dir = PathBuf::from(value);
+                index += 2;
+                continue;
             }
         } else if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("-C")) {
             if !value.is_empty() {
                 dir = PathBuf::from(value);
             }
         }
+        index += 1;
     }
     Ok(dir)
 }
 
-fn subcommand(args: &[OsString]) -> String {
-    let mut iter = args.iter().peekable();
-    while let Some(arg) = iter.next() {
-        let Some(raw) = arg.to_str() else {
-            return "?".into();
-        };
-        if raw == "-C" || raw == "-c" || raw == "--git-dir" || raw == "--work-tree" {
+fn subcommand_index(args: &[OsString]) -> Option<usize> {
+    let mut iter = args.iter().enumerate().peekable();
+    while let Some((index, arg)) = iter.next() {
+        let raw = arg.to_str()?;
+        if matches!(raw, "-C" | "-c" | "--git-dir" | "--work-tree") {
             iter.next();
             continue;
         }
         if raw.starts_with('-') {
             continue;
         }
-        return raw.to_string();
+        return Some(index);
     }
-    "?".into()
+    None
+}
+
+fn subcommand(args: &[OsString]) -> String {
+    subcommand_index(args)
+        .and_then(|index| args[index].to_str())
+        .unwrap_or("?")
+        .to_string()
+}
+
+fn subcommand_args(args: &[OsString]) -> &[OsString] {
+    subcommand_index(args)
+        .map(|index| &args[index + 1..])
+        .unwrap_or(&[])
 }
 
 fn classify(args: &[OsString]) -> OpClass {
     let sub = subcommand(args);
-    let rest: Vec<String> = args
-        .iter()
-        .filter_map(|a| a.to_str().map(|s| s.to_string()))
-        .collect();
-    let flags = |needle: &str| rest.iter().any(|a| a == needle);
+    let rest = subcommand_args(args);
+    let flags = |needle: &str| rest.iter().any(|a| a.to_str() == Some(needle));
     match sub.as_str() {
         "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame"
         | "grep" | "describe" | "shortlog" | "reflog" | "for-each-ref" | "cat-file"
@@ -444,16 +457,16 @@ fn classify(args: &[OsString]) -> OpClass {
             }
         }
         "tag" => {
-            if flags("-l") || flags("--list") || flags("-v") || rest.len() == 1 {
+            if flags("-l") || flags("--list") || flags("-v") || rest.is_empty() {
                 OpClass::ReadOnly
             } else {
                 OpClass::Refs
             }
         }
         "remote" => {
-            if rest.iter().any(|a| {
+            if rest.iter().filter_map(|a| a.to_str()).any(|a| {
                 matches!(
-                    a.as_str(),
+                    a,
                     "add" | "remove" | "rm" | "set-url" | "prune" | "set-head" | "set-branches"
                 )
             }) {
@@ -475,7 +488,11 @@ fn classify(args: &[OsString]) -> OpClass {
             }
         }
         "stash" => {
-            if rest.iter().any(|a| matches!(a.as_str(), "list" | "show")) {
+            if rest
+                .iter()
+                .filter_map(|a| a.to_str())
+                .any(|a| matches!(a, "list" | "show"))
+            {
                 OpClass::ReadOnly
             } else {
                 OpClass::Index
@@ -503,11 +520,16 @@ fn classify(args: &[OsString]) -> OpClass {
             dry_run: flags("-n") || flags("--dry-run"),
         },
         "worktree" => {
-            if rest.iter().any(|a| matches!(a.as_str(), "remove" | "rm")) {
+            if rest
+                .iter()
+                .filter_map(|a| a.to_str())
+                .any(|a| matches!(a, "remove" | "rm"))
+            {
                 OpClass::WorktreeRemove
             } else if rest
                 .iter()
-                .any(|a| matches!(a.as_str(), "add" | "prune" | "move"))
+                .filter_map(|a| a.to_str())
+                .any(|a| matches!(a, "add" | "prune" | "move"))
             {
                 OpClass::Refs
             } else {
@@ -548,15 +570,26 @@ fn positional_after_subcommand(args: &[OsString], sub: &str) -> Vec<String> {
 }
 
 fn worktree_target(args: &[OsString]) -> Option<PathBuf> {
+    let index = subcommand_index(args)?;
+    if args[index].to_str()? != "worktree" {
+        return None;
+    }
     let mut saw_remove = false;
-    for arg in args {
+    let mut end_of_options = false;
+    for arg in &args[index + 1..] {
         let raw = arg.to_str()?;
-        if matches!(raw, "remove" | "rm") {
-            saw_remove = true;
+        if !end_of_options && raw == "--" {
+            end_of_options = true;
             continue;
         }
-        if saw_remove && !raw.starts_with('-') {
-            return Some(PathBuf::from(raw));
+        if saw_remove {
+            if end_of_options || !raw.starts_with('-') {
+                return Some(PathBuf::from(raw));
+            }
+            continue;
+        }
+        if !end_of_options && matches!(raw, "remove" | "rm") {
+            saw_remove = true;
         }
     }
     None
@@ -704,6 +737,8 @@ fn render(args: &[OsString]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
     use super::*;
 
     fn args(raw: &[&str]) -> Vec<OsString> {
@@ -743,5 +778,283 @@ mod tests {
     fn reads_dash_c() {
         let dir = working_dir(&args(&["-C", "/tmp", "status"])).unwrap();
         assert_eq!(dir, PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn classifies_porcelain_and_plumbing_read_only() {
+        for command in [
+            "status",
+            "log",
+            "diff",
+            "show",
+            "rev-parse",
+            "ls-files",
+            "ls-tree",
+            "blame",
+            "grep",
+            "reflog",
+            "for-each-ref",
+            "cat-file",
+            "check-ignore",
+            "check-attr",
+            "var",
+            "symbolic-ref",
+            "help",
+            "version",
+            "init",
+            "clone",
+        ] {
+            assert_eq!(
+                classify(&args(&[command])),
+                OpClass::ReadOnly,
+                "read-only {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_plumbing_and_index_mutations() {
+        assert_eq!(classify(&args(&["update-ref"])), OpClass::Refs);
+        assert_eq!(classify(&args(&["filter-branch"])), OpClass::Refs);
+        assert_eq!(classify(&args(&["add", "."])), OpClass::Index);
+        assert_eq!(classify(&args(&["rm", "file"])), OpClass::Index);
+        assert_eq!(classify(&args(&["mv", "from", "to"])), OpClass::Index);
+        assert_eq!(classify(&args(&["restore", "file"])), OpClass::Index);
+        assert_eq!(classify(&args(&["apply", "patch"])), OpClass::Index);
+        assert_eq!(classify(&args(&["am", "mbox"])), OpClass::Index);
+    }
+
+    #[test]
+    fn classifies_worktree_add_remove_prune_move_and_list() {
+        assert_eq!(
+            classify(&args(&["worktree", "add", "/tmp/wt"])),
+            OpClass::Refs
+        );
+        assert_eq!(classify(&args(&["worktree", "prune"])), OpClass::Refs);
+        assert_eq!(
+            classify(&args(&["worktree", "move", "/tmp/old", "/tmp/new"])),
+            OpClass::Refs
+        );
+        assert_eq!(
+            classify(&args(&["worktree", "remove", "/tmp/wt"])),
+            OpClass::WorktreeRemove
+        );
+        assert_eq!(
+            classify(&args(&["worktree", "rm", "/tmp/wt"])),
+            OpClass::WorktreeRemove
+        );
+        assert_eq!(classify(&args(&["worktree", "list"])), OpClass::ReadOnly);
+    }
+
+    #[test]
+    fn classifies_checkout_switch_reset_clean_rebase_merge() {
+        assert_eq!(classify(&args(&["checkout", "main"])), OpClass::Index);
+        assert_eq!(
+            classify(&args(&["checkout", "-b", "topic"])),
+            OpClass::IndexAndRefs
+        );
+        assert_eq!(classify(&args(&["switch", "main"])), OpClass::Index);
+        assert_eq!(
+            classify(&args(&["switch", "-c", "topic"])),
+            OpClass::IndexAndRefs
+        );
+        assert_eq!(classify(&args(&["reset"])), OpClass::IndexAndRefs);
+        assert_eq!(classify(&args(&["reset", "--hard"])), OpClass::IndexAndRefs);
+        assert_eq!(
+            classify(&args(&["clean", "-n"])),
+            OpClass::Clean { dry_run: true }
+        );
+        assert_eq!(
+            classify(&args(&["clean", "--dry-run"])),
+            OpClass::Clean { dry_run: true }
+        );
+        assert_eq!(
+            classify(&args(&["clean", "-fdx"])),
+            OpClass::Clean { dry_run: false }
+        );
+        assert_eq!(classify(&args(&["rebase", "main"])), OpClass::IndexAndRefs);
+        assert_eq!(classify(&args(&["merge", "topic"])), OpClass::IndexAndRefs);
+    }
+
+    #[test]
+    fn classifies_stash_list_and_show_as_read_only() {
+        assert_eq!(classify(&args(&["stash", "list"])), OpClass::ReadOnly);
+        assert_eq!(classify(&args(&["stash", "show"])), OpClass::ReadOnly);
+        assert_eq!(classify(&args(&["stash"])), OpClass::Index);
+        assert_eq!(classify(&args(&["stash", "push"])), OpClass::Index);
+        assert_eq!(classify(&args(&["stash", "pop"])), OpClass::Index);
+    }
+
+    #[test]
+    fn classifies_branch_delete_and_copy_versus_list() {
+        assert_eq!(classify(&args(&["branch"])), OpClass::ReadOnly);
+        assert_eq!(classify(&args(&["branch", "--list"])), OpClass::ReadOnly);
+        assert_eq!(classify(&args(&["branch", "-d", "old"])), OpClass::Refs);
+        assert_eq!(classify(&args(&["branch", "-D", "old"])), OpClass::Refs);
+        assert_eq!(
+            classify(&args(&["branch", "-m", "old", "new"])),
+            OpClass::Refs
+        );
+        assert_eq!(
+            classify(&args(&["branch", "-C", "old", "new"])),
+            OpClass::Refs
+        );
+        assert_eq!(classify(&args(&["branch", "new"])), OpClass::Refs);
+    }
+
+    #[test]
+    fn parses_global_subcommands_after_flags() {
+        assert_eq!(subcommand(&args(&["-C", "/tmp", "status"])), "status");
+        assert_eq!(subcommand(&args(&["-C/tmp", "status"])), "status");
+        assert_eq!(
+            subcommand(&args(&["--git-dir", "/repo/.git", "commit"])),
+            "commit"
+        );
+        assert_eq!(
+            subcommand(&args(&["--git-dir=/repo/.git", "commit"])),
+            "commit"
+        );
+        assert_eq!(subcommand(&args(&["-c", "user.name=x", "push"])), "push");
+        assert_eq!(subcommand(&args(&["-cuser.name=x", "push"])), "push");
+    }
+
+    #[test]
+    fn global_working_dir_ignores_flags_after_subcommand() {
+        let cwd = std::env::current_dir().unwrap();
+
+        assert_eq!(
+            working_dir(&args(&["-C", "/tmp", "status"])).unwrap(),
+            PathBuf::from("/tmp")
+        );
+        assert_eq!(
+            working_dir(&args(&["-C/tmp", "status"])).unwrap(),
+            PathBuf::from("/tmp")
+        );
+        assert_eq!(
+            working_dir(&args(&["-C", "/tmp", "-C", "/other", "status"])).unwrap(),
+            PathBuf::from("/other")
+        );
+        assert_eq!(
+            working_dir(&args(&["-c", "user.name=x", "-C", "/tmp", "status"])).unwrap(),
+            PathBuf::from("/tmp")
+        );
+        assert_eq!(
+            working_dir(&args(&["--git-dir", "/repo/.git", "status"])).unwrap(),
+            cwd
+        );
+        assert_eq!(working_dir(&args(&["branch", "-C", "/tmp"])).unwrap(), cwd);
+        assert_eq!(
+            working_dir(&args(&["checkout", "-C", "/tmp"])).unwrap(),
+            cwd
+        );
+    }
+
+    #[test]
+    fn classification_ignores_global_option_values() {
+        assert_eq!(
+            classify(&args(&["-C", "/repo", "branch", "--list"])),
+            OpClass::ReadOnly
+        );
+        assert_eq!(
+            classify(&args(&["-c", "user.name=x", "checkout", "main"])),
+            OpClass::Index
+        );
+        assert_eq!(
+            classify(&args(&["--git-dir", "/repo/.git", "reset", "--hard"])),
+            OpClass::IndexAndRefs
+        );
+        assert_eq!(
+            classify(&args(&["-c", "guard.value=add", "remote", "-v"])),
+            OpClass::ReadOnly
+        );
+        assert_eq!(
+            classify(&args(&["-c", "guard.value=list", "stash", "push"])),
+            OpClass::Index
+        );
+        assert_eq!(
+            classify(&args(&["-c", "guard.value=remove", "worktree", "list"])),
+            OpClass::ReadOnly
+        );
+        assert_eq!(
+            classify(&args(&["-c", "guard.value=-n", "clean", "-fdx"])),
+            OpClass::Clean { dry_run: false }
+        );
+    }
+
+    #[test]
+    fn finds_remove_target_with_rm_flags_and_dashed_paths() {
+        assert_eq!(
+            worktree_target(&args(&["worktree", "remove", "--force", "/tmp/wt"])).as_deref(),
+            Some(Path::new("/tmp/wt"))
+        );
+        assert_eq!(
+            worktree_target(&args(&["worktree", "rm", "/tmp/wt"])).as_deref(),
+            Some(Path::new("/tmp/wt"))
+        );
+        assert_eq!(
+            worktree_target(&args(&["worktree", "remove", "--", "/tmp/-wt"])).as_deref(),
+            Some(Path::new("/tmp/-wt"))
+        );
+        assert_eq!(
+            worktree_target(&args(&["worktree", "remove", "/tmp/-wt"])).as_deref(),
+            Some(Path::new("/tmp/-wt"))
+        );
+        assert_eq!(
+            worktree_target(&args(&["worktree", "remove", "--", "--force"])).as_deref(),
+            Some(Path::new("--force"))
+        );
+    }
+
+    #[test]
+    fn finds_no_remove_target_for_missing_paths_and_other_operations() {
+        assert_eq!(worktree_target(&args(&["worktree", "remove"])), None);
+        assert_eq!(
+            worktree_target(&args(&["worktree", "remove", "--force"])),
+            None
+        );
+        assert_eq!(worktree_target(&args(&["worktree", "remove", "--"])), None);
+        assert_eq!(worktree_target(&args(&["worktree", "list"])), None);
+        assert_eq!(worktree_target(&args(&["worktree", "prune"])), None);
+        assert_eq!(
+            worktree_target(&args(&["worktree", "move", "/tmp/old", "/tmp/new"])),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_remove_target_ignores_global_option_values() {
+        assert_eq!(
+            worktree_target(&args(&["-c", "guard.value=remove", "worktree", "list"])),
+            None
+        );
+        assert_eq!(
+            worktree_target(&args(&[
+                "-c",
+                "guard.value=rm",
+                "worktree",
+                "add",
+                "/tmp/wt"
+            ])),
+            None
+        );
+        assert_eq!(
+            worktree_target(&args(&[
+                "-C", "/tmp", "worktree", "remove", "--force", "/tmp/wt"
+            ]))
+            .as_deref(),
+            Some(Path::new("/tmp/wt"))
+        );
+    }
+
+    #[test]
+    fn finds_remove_target_uses_first_target_and_requires_utf8() {
+        assert_eq!(
+            worktree_target(&args(&["worktree", "remove", "/tmp/first", "/tmp/second"])).as_deref(),
+            Some(Path::new("/tmp/first"))
+        );
+
+        let mut command = args(&["worktree", "remove"]);
+        command.push(OsString::from_vec(vec![0xff]));
+        assert_eq!(worktree_target(&command), None);
     }
 }

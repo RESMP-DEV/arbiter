@@ -124,6 +124,33 @@ opens, not a substitute for the graceful path.
 
 Do not use this to restart a desktop app that hosts conversations. The rule in `~/.zcode` memories still applies: relaunching ZCode Preview requires the user's confirmation.
 
+## Tetra guard integration
+
+Arbiter coordinates local M4 leases, while `RESMP-DEV/tetra-guard` coordinates
+cooperative GPU leases, live `nvidia-smi` occupancy, and SHA-256 Optane
+integrity on the Tetra compute host. Both tools share a canonical resource
+naming contract so M4-side callers and Tetra-side guards agree on resource
+identities without requiring a daemon or network listener:
+
+| Resource | Canonical Arbiter name |
+|---|---|
+| Tetra GPU `N` | `device:tetra:gpu:<N>` (e.g. `device:tetra:gpu:0`) |
+| Tetra Optane scratch/storage | `device:tetra-optane` |
+| Local vLLM tunnel service | `service:com.kearm.tetra-vllm-tunnel` |
+| Local vLLM tunnel port | `port:127.0.0.1:18317` |
+
+Wrap M4-initiated Tetra runs with explicit device claims:
+
+```bash
+arbiter run --claim device:tetra:gpu:1 --reason "qwen4 profile" -- <cmd>
+```
+
+On hosts where `arbiter` is installed alongside `tetra-guard`, `tetra-guard
+status` emits each active lease's canonical `arbiter_resources`, and
+`tetra-guard check-idle --check-arbiter` / `tetra-guard guard --check-arbiter`
+perform an opt-in read-only `arbiter check --json` cross-check before marking a
+GPU usable (failing closed on conflict or missing binary).
+
 ## Repository policy
 
 Add `.arbiter.toml` at a repository root:

@@ -252,6 +252,698 @@ fn gated_arb(fixture: &Fixture, agent: &str, args: &[&str], release: &Path) -> C
     command.spawn().unwrap()
 }
 
+fn ephemeral_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn serve_until_stopped<F>(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    respond: F,
+) -> thread::JoinHandle<()>
+where
+    F: Fn(&str) -> (&'static str, String) + Send + 'static,
+{
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while raw.len() < 8192 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&chunk[..n]);
+                                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&raw);
+                    let (status, body) = respond(&request);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn write_fake_launchctl(script: &Path, pid_state: &Path, invocations: &Path) {
+    fs::write(
+        script,
+        format!(
+            r#"#!/usr/bin/env bash
+state="{state}"
+invocations="{invocations}"
+if [ "$1" = "list" ]; then
+  if [ -f "$state" ]; then printf '"PID" = %s;\n' "$(cat "$state")"; else echo '"PID" = 0;'; fi
+  exit 0
+fi
+if [ "$1" = "kickstart" ]; then
+  if [ -f "$state" ]; then pid=$(( $(cat "$state") + 1 )); else pid=4242; fi
+  echo "$pid" > "$state"
+  printf '%s\n' "$*" >> "$invocations"
+  exit 0
+fi
+exit 1
+"#,
+            state = pid_state.display(),
+            invocations = invocations.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn check_conflict(fixture: &Fixture, resource: &str) -> Value {
+    let output = fixture
+        .arb("check-observer")
+        .arg("--json")
+        .args(["check", resource])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "conflicting resource {resource:?} did not exit 3: {}",
+        stderr(&output)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("conflict check stdout is not JSON: {}", stdout(&output)));
+    assert_eq!(
+        value["free"], false,
+        "conflict reported a free resource: {value}"
+    );
+    value
+}
+
+fn check_free(fixture: &Fixture, resource: &str) -> Value {
+    let output = fixture
+        .arb("check-observer")
+        .arg("--json")
+        .args(["check", resource])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "free resource {resource:?} was rejected: {}",
+        stderr(&output)
+    );
+    let value = json_output(&output);
+    assert_eq!(
+        value["free"], true,
+        "free resource was reported held: {value}"
+    );
+    value
+}
+
+#[test]
+fn arb_oracle_11_network_port_collision_and_wildcard_exclusivity() {
+    let fixture = Fixture::new();
+    let port = ephemeral_port();
+    let other_port = ephemeral_port();
+
+    let wildcard = fixture.json("tcp-owner", &["claim", &format!("port:*:{port}")]);
+    let wildcard_group = wildcard["group_id"].as_str().unwrap().to_string();
+
+    check_conflict(&fixture, &format!("port:127.0.0.1:{port}"));
+    check_conflict(&fixture, &format!("port:0.0.0.0:{port}"));
+
+    let loopback_denied = fixture.run("contender", &["claim", &format!("port:127.0.0.1:{port}")]);
+    assert_eq!(
+        loopback_denied.status.code(),
+        Some(3),
+        "loopback claim was not denied by the wildcard: {}",
+        stderr(&loopback_denied)
+    );
+    let any_host_denied = fixture.run("contender", &["claim", &format!("port:0.0.0.0:{port}")]);
+    assert_eq!(
+        any_host_denied.status.code(),
+        Some(3),
+        "any-host claim was not denied by the wildcard: {}",
+        stderr(&any_host_denied)
+    );
+
+    let other = fixture.json("tcp-owner", &["claim", &format!("port:*:{other_port}")]);
+    let other_group = other["group_id"].as_str().unwrap().to_string();
+    assert!(
+        fixture
+            .run("tcp-owner", &["release", &other_group])
+            .status
+            .success(),
+        "different-port wildcard claim could not be released"
+    );
+
+    assert!(
+        fixture
+            .run("tcp-owner", &["release", &wildcard_group])
+            .status
+            .success(),
+        "wildcard claim could not be released"
+    );
+    check_free(&fixture, &format!("port:127.0.0.1:{port}"));
+
+    let loopback = fixture.json("tcp-owner", &["claim", &format!("port:127.0.0.1:{port}")]);
+    let tcp_group = loopback["group_id"].as_str().unwrap().to_string();
+    let leases = loopback["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["host"], "127.0.0.1");
+    assert_eq!(leases[0]["proto"], "tcp");
+
+    let udp = fixture.json("udp-owner", &["claim", &format!("port:{port}/udp")]);
+    let udp_group = udp["group_id"].as_str().unwrap().to_string();
+    check_conflict(&fixture, &format!("port:{port}/udp"));
+    check_conflict(&fixture, &format!("port:*:{port}/udp"));
+    check_conflict(&fixture, &format!("port:127.0.0.1:{port}"));
+
+    assert!(
+        fixture
+            .run("tcp-owner", &["release", &tcp_group])
+            .status
+            .success(),
+        "tcp claim could not be released"
+    );
+    assert!(
+        fixture
+            .run("udp-owner", &["release", &udp_group])
+            .status
+            .success(),
+        "udp claim could not be released"
+    );
+
+    let both = fixture.json(
+        "dual-owner",
+        &[
+            "claim",
+            &format!("port:{port}/tcp"),
+            &format!("port:{port}/udp"),
+        ],
+    );
+    let leases = both["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 2, "tcp and udp claims were collapsed");
+    let group = both["group_id"].as_str().unwrap().to_string();
+    assert!(
+        fixture
+            .run("dual-owner", &["release", &group])
+            .status
+            .success(),
+        "dual protocol claim could not be released"
+    );
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn arb_oracle_12_live_loopback_listener_scan_oracle() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(
+        fixture.config(),
+        format!(
+            "[scan]\nknown_ports = [{port}]\nroots = [\"{}\"]\n",
+            fixture.dir.path().display()
+        ),
+    )
+    .unwrap();
+    let fake_ps = fixture.dir.path().join("ps");
+    fs::write(
+        &fake_ps,
+        r#"#!/usr/bin/env bash
+if [ "$1" = "-p" ] && [ "$#" -ge 3 ]; then
+  echo "process-start-$2"
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ps, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut command = fixture.arb("scan-observer");
+    command
+        .env("ARBITER_PS", &fake_ps)
+        .arg("--json")
+        .args(["scan", "--check"])
+        .current_dir(fixture.dir.path());
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "scan over an unclaimed known listener failed: {}",
+        stderr(&output)
+    );
+    let report = json_output(&output);
+    let observed = report["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["port"].as_u64() == Some(u64::from(port)))
+        .unwrap_or_else(|| panic!("scan did not observe the live listener on {port}: {report}"));
+    assert_eq!(observed["known"], true);
+    assert_eq!(observed["claimed_by"], Value::Null);
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "unclaimed_listener"),
+        "an unclaimed known listener produced no finding: {report}"
+    );
+
+    let mut claim = fixture.arb("scan-holder");
+    claim
+        .env("ARBITER_PS", &fake_ps)
+        .arg("--json")
+        .arg("claim")
+        .arg(format!("port:127.0.0.1:{port}"))
+        .arg("--pid")
+        .arg(std::process::id().to_string());
+    let output = claim.output().unwrap();
+    let claimed = json_output(&output);
+    let group = claimed["group_id"].as_str().unwrap().to_string();
+
+    let mut command = fixture.arb("scan-observer");
+    command
+        .env("ARBITER_PS", &fake_ps)
+        .arg("--json")
+        .args(["scan", "--check"])
+        .current_dir(fixture.dir.path());
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "scan failed while the live listener was claimed: {}",
+        stderr(&output)
+    );
+    let report = json_output(&output);
+    let observed = report["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["port"].as_u64() == Some(u64::from(port)))
+        .unwrap_or_else(|| panic!("scan lost the live listener on {port}: {report}"));
+    assert_eq!(observed["claimed_by"], "scan-holder");
+    assert_eq!(observed["known"], true);
+    assert!(
+        report["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|lease| lease["agent"] == "scan-holder"),
+        "scan did not associate the lease with the live port: {report}"
+    );
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding["code"] != "port_owner_mismatch"),
+        "a single matching holder produced a conflict finding: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .all(|finding| !(finding["code"] == "unclaimed_listener"
+                && finding["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&port.to_string()))),
+        "a claimed listener still reported unclaimed: {findings:?}"
+    );
+
+    let mut release = fixture.arb("scan-holder");
+    release
+        .env("ARBITER_PS", &fake_ps)
+        .arg("release")
+        .arg(&group);
+    let output = release.output().unwrap();
+    assert!(
+        output.status.success(),
+        "scan holder claim could not be released: {}",
+        stderr(&output)
+    );
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn arb_oracle_13_tunnel_health_only_service_restart_oracle() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mode = fixture.dir.path().join("mode");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let mode_path = mode.clone();
+    let server = serve_until_stopped(listener, stop_thread, move |request| {
+        let healthy = fs::read_to_string(&mode_path)
+            .map(|text| text.trim() == "ok")
+            .unwrap_or(false);
+        if request.starts_with("GET /v1/models") {
+            if healthy {
+                ("200 OK", "{\"model\":\"tunnel\"}".to_string())
+            } else {
+                ("503 Service Unavailable", "unavailable".to_string())
+            }
+        } else {
+            ("404 Not Found", "no".to_string())
+        }
+    });
+
+    let launchctl = fixture.dir.path().join("launchctl");
+    let pid_state = fixture.dir.path().join("launchd.pid");
+    let invocations = fixture.dir.path().join("launchctl-invocations");
+    write_fake_launchctl(&launchctl, &pid_state, &invocations);
+    fs::write(
+        fixture.config(),
+        format!(
+            r#"[services.tunnel]
+port = {port}
+health_url = "http://127.0.0.1:{port}/v1/models"
+health_timeout = "1s"
+"#
+        ),
+    )
+    .unwrap();
+
+    fs::write(&mode, "fail").unwrap();
+    let blocked = fixture
+        .arb("operator")
+        .env("ARBITER_LAUNCHCTL_BIN", &launchctl)
+        .args(["--json", "service", "restart", "tunnel"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        blocked.status.code(),
+        Some(4),
+        "an unhealthy health-only restart did not fail closed: {}",
+        stderr(&blocked)
+    );
+    assert!(
+        stderr(&blocked).contains("timed out"),
+        "unhealthy restart failed for an unexpected reason: {}",
+        stderr(&blocked)
+    );
+    assert!(
+        !stdout(&blocked).contains("\"health_ok\""),
+        "unhealthy restart reported a health verdict: {}",
+        stdout(&blocked)
+    );
+    assert_eq!(
+        fs::read_to_string(&invocations).unwrap().lines().count(),
+        1,
+        "the failed restart did not attempt exactly one kickstart"
+    );
+    assert_eq!(fixture.lease_count(), 0);
+
+    fs::write(&mode, "ok").unwrap();
+    let restarted = fixture
+        .arb("operator")
+        .env("ARBITER_LAUNCHCTL_BIN", &launchctl)
+        .args(["--json", "service", "restart", "tunnel"])
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+
+    assert!(
+        restarted.status.success(),
+        "healthy health-only restart failed: {}",
+        stderr(&restarted)
+    );
+    let report = json_output(&restarted);
+    assert_eq!(report["health_ok"], true);
+    assert_eq!(report["forced"], false);
+    assert_eq!(report["before_pid"], 4242);
+    assert_eq!(report["after_pid"], 4243);
+    assert_eq!(
+        fs::read_to_string(&invocations).unwrap().lines().count(),
+        2,
+        "the healthy restart did not kickstart on a new pid"
+    );
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+#[test]
+fn arb_oracle_14_service_idle_gate_http_error_and_json_oracles() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mode = fixture.dir.path().join("mode");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let mode_path = mode.clone();
+    let server = serve_until_stopped(listener, stop_thread, move |request| {
+        let mode = fs::read_to_string(&mode_path).unwrap_or_default();
+        let mode = mode.trim().to_string();
+        if request.starts_with("GET /metrics") {
+            match mode.as_str() {
+                "500" => ("500 Internal Server Error", "boom".to_string()),
+                "busy" => ("200 OK", "{\"active_requests\": 2}".to_string()),
+                "malformed" => ("200 OK", "not-json{".to_string()),
+                _ => ("200 OK", "{\"active_requests\": 0}".to_string()),
+            }
+        } else if request.starts_with("GET /health") {
+            ("200 OK", "ok".to_string())
+        } else {
+            ("404 Not Found", "no".to_string())
+        }
+    });
+
+    let launchctl = fixture.dir.path().join("launchctl");
+    let pid_state = fixture.dir.path().join("launchd.pid");
+    let invocations = fixture.dir.path().join("launchctl-invocations");
+    write_fake_launchctl(&launchctl, &pid_state, &invocations);
+    fs::write(
+        fixture.config(),
+        format!(
+            r#"[services.gated]
+port = {port}
+idle_url = "http://127.0.0.1:{port}/metrics"
+idle_key = "active_requests"
+health_url = "http://127.0.0.1:{port}/health"
+idle_timeout = "1s"
+health_timeout = "1s"
+"#
+        ),
+    )
+    .unwrap();
+
+    for scenario in ["500", "busy", "malformed"] {
+        fs::write(&mode, scenario).unwrap();
+        let output = fixture
+            .arb("operator")
+            .env("ARBITER_LAUNCHCTL_BIN", &launchctl)
+            .args(["--json", "service", "restart", "gated"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "idle scenario {scenario:?} did not block the restart: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("timed out"),
+            "idle scenario {scenario:?} failed for an unexpected reason: {}",
+            stderr(&output)
+        );
+        assert!(
+            !stdout(&output).contains("\"health_ok\""),
+            "idle scenario {scenario:?} reported a restart verdict: {}",
+            stdout(&output)
+        );
+    }
+    assert!(
+        !invocations.exists(),
+        "a blocked idle gate still kickstarted the service"
+    );
+    assert_eq!(fixture.lease_count(), 0);
+
+    fs::write(&mode, "idle").unwrap();
+    let restarted = fixture
+        .arb("operator")
+        .env("ARBITER_LAUNCHCTL_BIN", &launchctl)
+        .args(["--json", "service", "restart", "gated"])
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+
+    assert!(
+        restarted.status.success(),
+        "idle restart failed: {}",
+        stderr(&restarted)
+    );
+    let report = json_output(&restarted);
+    assert_eq!(report["health_ok"], true);
+    assert_eq!(report["forced"], false);
+    assert_eq!(report["before_pid"], 0);
+    assert_eq!(report["after_pid"], 4242);
+    assert_eq!(
+        fs::read_to_string(&invocations).unwrap().lines().count(),
+        1,
+        "the idle restart did not kickstart exactly once"
+    );
+    assert_eq!(fixture.lease_count(), 0);
+}
+
+const CHURN_SCRIPT: &str =
+    r#"log="$1"; printf 'start %s\n' "$$" >> "$log"; sleep 0.1; printf 'end %s\n' "$$" >> "$log""#;
+const CHURN_SCOPED_SCRIPT: &str = r#"target="$1"; printf 'scoped %s\n' "$$" >> "$target""#;
+
+#[test]
+fn arb_oracle_15_fast_burst_churn_and_short_ttl_reclaim_oracle() {
+    let fixture = Fixture::new();
+
+    let ttl_holder = fixture.json(
+        "ttl-holder",
+        &["claim", "device:tetra:gpu:0", "--ttl", "1s"],
+    );
+    let ttl_group = ttl_holder["group_id"].as_str().unwrap().to_string();
+    check_conflict(&fixture, "device:tetra:gpu:0");
+    wait_until(|| (fixture.lease_count() == 0).then_some(()));
+    check_free(&fixture, "device:tetra:gpu:0");
+
+    let reclaimed = fixture.json(
+        "ttl-reclaimer",
+        &["claim", "device:tetra:gpu:0", "--ttl", "30s"],
+    );
+    let reclaimed_group = reclaimed["group_id"].as_str().unwrap().to_string();
+    assert!(
+        fixture
+            .run("ttl-reclaimer", &["release", &reclaimed_group])
+            .status
+            .success(),
+        "expired device lease was not immediately reclaimable"
+    );
+    assert!(
+        !fixture
+            .run("ttl-holder", &["release", &ttl_group])
+            .status
+            .success(),
+        "the expired device group was still releasable, so expiry was not proven"
+    );
+
+    let release = fixture.dir.path().join("release-burst");
+    let log = fixture.dir.path().join("churn.log");
+    let mut children = Vec::new();
+    for index in 0..12 {
+        let agent = format!("churn-{index}");
+        children.push(gated_arb(
+            &fixture,
+            &agent,
+            &[
+                "run",
+                "--claim",
+                "device:tetra:gpu:0",
+                "--wait",
+                "30s",
+                "--ttl",
+                "1s",
+                "--",
+                "sh",
+                "-c",
+                CHURN_SCRIPT,
+                "sh",
+                log.to_str().unwrap(),
+            ],
+            &release,
+        ));
+    }
+    for index in 0..4 {
+        let agent = format!("scoped-{index}");
+        let scoped = fixture.dir.path().join(format!("scoped-{index}.txt"));
+        children.push(gated_arb(
+            &fixture,
+            &agent,
+            &[
+                "run",
+                "--claim",
+                &format!("name:churn-scoped-{index}"),
+                "--scoped-path",
+                scoped.to_str().unwrap(),
+                "--wait",
+                "30s",
+                "--ttl",
+                "30s",
+                "--",
+                "sh",
+                "-c",
+                CHURN_SCOPED_SCRIPT,
+                "sh",
+                scoped.to_str().unwrap(),
+            ],
+            &release,
+        ));
+    }
+
+    fs::write(&release, b"go").unwrap();
+    for child in children {
+        let output = finish(child);
+        let text = stderr(&output);
+        assert!(
+            !text.contains("panicked")
+                && !text.contains("database is locked")
+                && !text.contains("SQLITE_BUSY"),
+            "concurrent churn surfaced a database failure: {text}"
+        );
+        assert!(
+            output.status.success(),
+            "a churn worker failed: {text}\nstdout: {}",
+            stdout(&output)
+        );
+    }
+
+    let log_text = fs::read_to_string(&log).unwrap();
+    let mut depth = 0i32;
+    let mut max_depth = 0i32;
+    let mut starts = 0usize;
+    for line in log_text.lines() {
+        if line.starts_with("start ") {
+            starts += 1;
+            depth += 1;
+            max_depth = max_depth.max(depth);
+        } else if line.starts_with("end ") {
+            depth -= 1;
+        }
+    }
+    assert_eq!(starts, 12, "not every device contender ran its command");
+    assert_eq!(depth, 0, "device holder accounting leaked an open interval");
+    assert_eq!(
+        max_depth, 1,
+        "device:tetra:gpu:0 had overlapping holders: {}",
+        log_text
+    );
+    for index in 0..4 {
+        let scoped = fixture.dir.path().join(format!("scoped-{index}.txt"));
+        assert!(
+            scoped.exists(),
+            "disjoint scoped worker {index} did not run its command"
+        );
+    }
+
+    let status = fixture.status();
+    assert_eq!(status["leases"].as_array().unwrap().len(), 0);
+    assert_eq!(status["waiters"].as_array().unwrap().len(), 0);
+}
+
 #[test]
 fn arb_oracle_01_disjoint_scoped_writes_allowed_and_overlap_denied() {
     let fixture = Fixture::new();
