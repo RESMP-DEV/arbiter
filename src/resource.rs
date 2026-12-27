@@ -481,7 +481,8 @@ fn normalize_host(raw: &str) -> String {
     } else {
         raw
     };
-    match host {
+    let host = host.to_ascii_lowercase();
+    match host.as_str() {
         "" | "*" | "0.0.0.0" | "::" => "*".to_string(),
         "localhost" => "127.0.0.1".to_string(),
         other => {
@@ -507,8 +508,15 @@ fn normalize_host(raw: &str) -> String {
     }
 }
 
-fn hosts_overlap(a: &str, b: &str) -> bool {
-    a == "*" || b == "*" || a == b
+fn is_loopback_host(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(host == "localhost")
+}
+
+pub fn hosts_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (normalize_host(a), normalize_host(b));
+    a == "*" || b == "*" || a == b || (is_loopback_host(&a) && is_loopback_host(&b))
 }
 
 #[cfg(test)]
@@ -687,6 +695,18 @@ mod tests {
         assert!(Resource::parse("path:", &config(), Path::new("/tmp")).is_err());
         assert!(Resource::parse("oracle:/repo", &config(), Path::new("/tmp")).is_err());
         assert!(Resource::parse("name:release:ro", &config(), Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn loopback_hosts_conflict_across_ipv4_ipv6_and_localhost() {
+        let cfg = config();
+        let loopback = Resource::parse("port:8000@127.0.0.1", &cfg, Path::new("/tmp")).unwrap();
+        let ipv6_loopback = Resource::parse("port:8000@::1", &cfg, Path::new("/tmp")).unwrap();
+        assert!(loopback.conflicts_with(&ipv6_loopback, false));
+        assert!(ipv6_loopback.conflicts_with(&loopback, false));
+        assert!(hosts_overlap("127.0.0.1", "127.0.0.2"));
+        assert!(hosts_overlap("localhost", "[::1]"));
+        assert!(!hosts_overlap("127.0.0.1", "10.0.0.1"));
     }
 
     #[test]

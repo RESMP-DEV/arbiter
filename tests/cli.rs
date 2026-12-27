@@ -806,12 +806,12 @@ fn scan_detects_two_live_sessions_in_one_worktree() {
     std::os::unix::fs::symlink("/bin/sleep", bin.join("claude")).unwrap();
 
     let mut first = Command::new(bin.join("codex"))
-        .arg("20")
+        .arg("120")
         .current_dir(&repo)
         .spawn()
         .unwrap();
     let mut second = Command::new(bin.join("claude"))
-        .arg("20")
+        .arg("120")
         .current_dir(&repo)
         .spawn()
         .unwrap();
@@ -1032,7 +1032,7 @@ fn git_clean_refuses_a_live_agent_in_the_worktree() {
     fs::create_dir(&bin).unwrap();
     std::os::unix::fs::symlink("/bin/sleep", bin.join("codex")).unwrap();
     let mut live = Command::new(bin.join("codex"))
-        .arg("20")
+        .arg("120")
         .current_dir(&repo)
         .spawn()
         .unwrap();

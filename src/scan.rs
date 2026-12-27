@@ -736,24 +736,8 @@ fn known_port_set(config: &Config, repo_ports: &BTreeSet<u16>) -> BTreeSet<u16> 
         .collect()
 }
 
-fn normalize_host(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let unbracketed = trimmed.trim_start_matches('[').trim_end_matches(']');
-    match unbracketed {
-        "" | "*" | "0.0.0.0" | "::" => "*".to_string(),
-        other => other.to_ascii_lowercase(),
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(host == "localhost")
-}
-
 fn hosts_overlap(a: &str, b: &str) -> bool {
-    let (a, b) = (normalize_host(a), normalize_host(b));
-    a == "*" || b == "*" || a == b || (is_loopback_host(&a) && is_loopback_host(&b))
+    crate::resource::hosts_overlap(a, b)
 }
 
 fn add_worktree_findings(worktrees: &[WorktreeReport], findings: &mut Vec<Finding>) {
